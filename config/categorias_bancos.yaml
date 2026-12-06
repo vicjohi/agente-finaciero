@@ -1,0 +1,154 @@
+# Reglas deterministas de categorización para extractos bancarios (Perú)
+default_category: otros
+
+categorias:
+  salario:
+    - planilla
+    - haberes
+    - sueldo
+    - salario
+    - honorarios
+    - rxh
+    - pago nomina
+    - remuneracion
+    - cts
+    - gratificacion
+
+  vivienda:
+    - alquiler
+    - renta
+    - hipoteca
+    - mantenimiento edificio
+    - junta propietarios
+    - inmobiliaria
+    - condominio
+    - arbitrios
+    - predial
+
+  servicios:
+    - luz del sur
+    - enel
+    - pluz
+    - sedapal
+    - calidda
+    - movistar
+    - claro
+    - entel
+    - bitel
+    - win
+    - internet
+    - telefonia
+    - energia
+    - agua
+    - gas natural
+    - netflix
+    - spotify
+    - google
+
+  alimentacion:
+    - wong
+    - metro
+    - plaza vea
+    - plazavea
+    - vivanda
+    - tottus
+    - makros
+    - makro
+    - tambo
+    - oxxo
+    - mass
+    - supermercado
+    - minimarket
+    - bodega
+    - mercado
+    - panaderia
+
+  restaurantes:
+    - restaurante
+    - restaurant
+    - chifa
+    - polleria
+    - pardos
+    - rokys
+    - norkys
+    - starbucks
+    - juan valdez
+    - kfc
+    - bembos
+    - mcdonalds
+    - burger king
+    - pizza
+    - rappi
+    - pedidosya
+    - cafeteria
+    - cafe
+    - almuerzo
+    - cena
+
+  transporte:
+    - uber
+    - cabify
+    - indrive
+    - yango
+    - taxi
+    - metropolitano
+    - linea 1
+    - corredor
+    - peaje
+    - rutas de lima
+    - grifo
+    - primax
+    - repsol
+    - pecsa
+    - petroperu
+    - combustible
+    - gasolina
+    - estacionamiento
+    - latam
+    - sky airline
+
+  salud:
+    - inkafarma
+    - mifarma
+    - botica
+    - farmacia
+    - clinica
+    - hospital
+    - laboratorio
+    - roe
+    - suiza lab
+    - rimac
+    - pacifico
+    - sanitas
+    - mapfre
+    - consulta medica
+    - odontologia
+    - seguro salud
+
+  transferencia:
+    - transferencia interna
+    - transferencia interbancaria
+    - entre cuentas
+    - cuentas propias
+    - traslado
+    - pago plin
+    - envio plin
+    - recibo plin
+    - transferencia
+    - trf
+    - cci
+    - plin
+    - yape
+    - te pago
+    - te pagaron
+    - pagaste
+    - envio
+    - deposito
+    - retiro cajero
+    - atm
+    - globalnet
+
+  otros:
+    - otros
+    - varios
+    - comision mantenimiento

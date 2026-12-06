@@ -1,0 +1,5 @@
+Tipo de Transacción;Origen;Destino;Monto;Mensaje;Fecha de operación
+PAGASTE;Jose;Pardos Chicken;S/ 58,00;Almuerzo familiar;12/11/2026 13:45:10
+TE PAGARON;Cliente X;Jose;350.00;Honorarios asesoria;16/11/2026 10:15:00
+PAGASTE;Jose;Metro Express;42.90;Compras minimarket;20/11/2026 19:20:05
+PAGASTE;Jose;Juan Perez;100.00;Transferencia entre amigos;25/11/2026 09:00:00

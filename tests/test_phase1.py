@@ -84,7 +84,7 @@ def test_politica_yaml_estructura_y_limites() -> None:
     }
     assert required_keys.issubset(data.keys())
 
-    assert data["moneda_base"] == "USD"
+    assert data["moneda_base"] in {"USD", "PEN", "EUR"}
     benchmark = data["benchmark_retorno"]
     assert isinstance(benchmark, dict) and len(benchmark) >= 2
     assert sum(benchmark.values()) == pytest.approx(1.0)

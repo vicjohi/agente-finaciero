@@ -74,6 +74,14 @@ def upsert_fx_reference(
 
     base_ccy = moneda_base.strip().upper() or "USD"
     with connect_sqlite(resolved_db, read_only=False) as conn:
+        conn.execute("DELETE FROM fx_reference WHERE moneda_base != ?", (base_ccy,))
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO fx_reference (currency, moneda_base, rate_to_base, as_of_date)
+            VALUES (?, ?, 1.0, '1970-01-01')
+            """,
+            (base_ccy, base_ccy),
+        )
         for item in rates:
             conn.execute(
                 """

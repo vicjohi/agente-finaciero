@@ -1,5 +1,5 @@
 # Política de inversión personal (versión estructurada para validación en Python)
-moneda_base: USD
+moneda_base: PEN
 
 benchmark_retorno:
   VWRA: 0.80

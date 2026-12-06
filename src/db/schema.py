@@ -405,13 +405,15 @@ def init_personal_db(
     base_currency = moneda_base.strip().upper() or "USD"
     with connect_sqlite(resolved, read_only=False) as conn:
         conn.executescript(_PERSONAL_TABLES_SQL)
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO fx_reference (currency, moneda_base, rate_to_base, as_of_date)
-            VALUES (?, ?, 1.0, '1970-01-01')
-            """,
-            (base_currency, base_currency),
-        )
+        existing_fx = conn.execute("SELECT COUNT(*) FROM fx_reference").fetchone()[0]
+        if int(existing_fx) == 0:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO fx_reference (currency, moneda_base, rate_to_base, as_of_date)
+                VALUES (?, ?, 1.0, '1970-01-01')
+                """,
+                (base_currency, base_currency),
+            )
         conn.executescript(_PERSONAL_VIEWS_SQL)
         conn.execute("PRAGMA journal_mode=DELETE;")
     return resolved
