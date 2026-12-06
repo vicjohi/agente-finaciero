@@ -1,0 +1,85 @@
+# Política de inversión personal (versión estructurada para validación en Python)
+moneda_base: USD
+
+benchmark_retorno:
+  VWRA: 0.80
+  BONOS_GLOBAL: 0.20
+
+bloques:
+  nucleo:
+    min: 0.70
+    max: 0.90
+  satelites:
+    max_total: 0.25
+    max_por_activo: 0.05
+
+banda_rebalanceo: 0.05
+liquidez_meses_gasto: 6
+ter_max: 0.0025
+costo_operacion_max_pct: 0.005
+
+vigencia:
+  desde: "2026-12-05"
+  revisar_cada_meses: 12
+
+universo_etfs:
+  - ticker: VWRA
+    nombre: Vanguard FTSE All-World UCITS ETF (USD) Acc
+    bloque: nucleo
+    categoria: renta_variable_global
+    ter: 0.0022
+  - ticker: IWDA
+    nombre: iShares Core MSCI World UCITS ETF (USD) Acc
+    bloque: nucleo
+    categoria: renta_variable_desarrollados
+    ter: 0.0020
+  - ticker: CSPX
+    nombre: iShares Core S&P 500 UCITS ETF (USD) Acc
+    bloque: nucleo
+    categoria: renta_variable_eeuu
+    ter: 0.0007
+  - ticker: EIMI
+    nombre: iShares Core MSCI EM IMI UCITS ETF (USD) Acc
+    bloque: nucleo
+    categoria: renta_variable_emergentes
+    ter: 0.0018
+  - ticker: EXUS
+    nombre: Xtrackers MSCI World ex USA UCITS ETF (USD) Acc
+    bloque: nucleo
+    categoria: renta_variable_ex_eeuu
+    ter: 0.0015
+  - ticker: AGGU
+    nombre: iShares Core Global Aggregate Bond UCITS ETF (USD Hedged) Acc
+    bloque: nucleo
+    categoria: renta_fija_global
+    ter: 0.0010
+  - ticker: IBTA
+    nombre: iShares $ Treasury Bond 1-3yr UCITS ETF (USD) Acc
+    bloque: nucleo
+    categoria: renta_fija_corto_plazo
+    ter: 0.0007
+  - ticker: IB01
+    nombre: iShares $ Treasury Bond 0-1yr UCITS ETF (USD) Acc
+    bloque: liquidez
+    categoria: tbills_liquidez
+    ter: 0.0007
+  - ticker: DTLA
+    nombre: iShares $ Treasury Bond 20+yr UCITS ETF (USD) Acc
+    bloque: satelites
+    categoria: renta_fija_larga_duracion
+    ter: 0.0007
+  - ticker: LQDA
+    nombre: iShares $ Corp Bond UCITS ETF (USD) Acc
+    bloque: satelites
+    categoria: credito_corporativo
+    ter: 0.0020
+  - ticker: IUIT
+    nombre: iShares S&P 500 Information Technology Sector UCITS ETF (USD) Acc
+    bloque: satelites
+    categoria: sector_tecnologia
+    ter: 0.0015
+  - ticker: IGLN
+    nombre: iShares Physical Gold ETC (USD)
+    bloque: satelites
+    categoria: oro_fisico
+    ter: 0.0012

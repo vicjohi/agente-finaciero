@@ -1,0 +1,112 @@
+name: fin-agent
+
+x-base: &base
+  image: fin-agent:local
+  build: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    TZ: ${TZ:-UTC}
+    HF_HUB_OFFLINE: '1'
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - 'no-new-privileges:true'
+
+services:
+  agent:
+    <<: *base
+    profiles: [agent]
+    command: [python, -m, src.agent.main]
+    stdin_open: true
+    tty: true
+    volumes:
+      - market_data:/data/market:ro
+      - personal_data:/data/personal:ro
+      - agent_state:/data/state
+      - hf_cache:/hf:ro
+      - ./config:/app/config:ro
+
+  simulator:
+    <<: *base
+    profiles: [sim]
+    command: [python, -m, src.engine.simulator]
+    volumes:
+      - market_data:/data/market:ro
+      - personal_data:/data/personal:ro
+      - agent_state:/data/state:ro
+      - ./config:/app/config:ro
+
+  sync:
+    <<: *base
+    profiles: [sync]
+    command: [python, -m, src.jobs.sync]
+    volumes:
+      - market_data:/data/market
+      - ./config:/app/config:ro
+
+  ingest:
+    <<: *base
+    profiles: [ingest]
+    command: [python, -m, src.jobs.ingest]
+    volumes:
+      - personal_data:/data/personal
+      - agent_state:/data/state
+      - hf_cache:/hf:ro
+      - ./inbox:/inbox:ro
+      - ./config:/app/config:ro
+
+  watcher:
+    <<: *base
+    profiles: [always-on]
+    command: [python, -m, src.jobs.watcher]
+    restart: unless-stopped
+    volumes:
+      - market_data:/data/market:ro
+      - personal_data:/data/personal:ro
+      - ./config:/app/config:ro
+
+  ib-gateway:
+    image: ghcr.io/gnzsnz/ib-gateway:stable
+    profiles: [broker]
+    restart: unless-stopped
+    environment:
+      TWS_USERID: ${IBKR_USER:-}
+      TWS_PASSWORD: ${IBKR_PASS:-}
+      TRADING_MODE: ${IBKR_MODE:-paper}
+    expose:
+      - "4004"
+
+  fetch-models:
+    <<: *base
+    profiles: [setup]
+    command: [python, -m, src.jobs.fetch_models]
+    environment:
+      TZ: ${TZ:-UTC}
+      HF_HUB_OFFLINE: '0'
+    volumes:
+      - hf_cache:/hf
+
+  test:
+    <<: *base
+    profiles: [test]
+    command: [python, -m, pytest, -q, -o, cache_dir=/tmp/.pytest_cache]
+
+  ollama:
+    image: ollama/ollama
+    profiles: [local-llm]
+    ports:
+      - '127.0.0.1:11434:11434'
+    volumes:
+      - ollama:/root/.ollama
+
+volumes:
+  market_data:
+  personal_data:
+  agent_state:
+  hf_cache:
+  ollama:

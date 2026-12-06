@@ -1,0 +1,28 @@
+# Secretos y entorno local
+.env
+.env.local
+.env.*.local
+
+# Datos locales, respaldos e inbox
+backups/
+inbox/*
+!inbox/.gitkeep
+data/
+lancedb/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Python y caché
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/

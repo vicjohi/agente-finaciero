@@ -1,0 +1,1 @@
+"""Datos sintéticos para pruebas."""
