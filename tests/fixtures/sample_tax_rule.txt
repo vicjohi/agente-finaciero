@@ -1,0 +1,5 @@
+Regla fiscal sintética de referencia (vigencia 2026-01-01)
+
+Los ETFs domiciliados en Irlanda bajo regulación UCITS de acumulación (Acc) difieren la tributación local por dividendos hasta la venta de participaciones y evitan la retención del 30% sobre dividendos de EE. UU. aplicable a ETFs domiciliados en EE. UU. para inversores no residentes.
+
+Siempre conservar el costo base, la fecha de operación y el tipo de cambio en moneda_base dentro de personal.db.

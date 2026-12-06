@@ -1,0 +1,13 @@
+date,account_id,account_name,account_type,is_liquid,tx_type,category,ticker,quantity,price,amount,fee,currency,description
+2026-10-01,bank_usd,Cuenta Liquidez USD,savings,1,deposit,reserva,,0,0,7000,0,USD,Fondo de emergencia inicial
+2026-10-05,bank_pen,Cuenta Gastos PEN,checking,1,income,salario,,0,0,7400,0,PEN,Ingreso mensual octubre
+2026-10-15,bank_pen,Cuenta Gastos PEN,checking,1,expense,vivienda,,0,0,3700,0,PEN,Gastos mensuales octubre
+2026-10-20,ibkr_usd,Broker IBKR Paper,brokerage,0,deposit,fondeo,,0,0,12000,0,USD,Transferencia a broker
+2026-10-21,ibkr_usd,Broker IBKR Paper,brokerage,0,buy,nucleo,VWRA,66,100,6600,5,USD,Compra inicial VWRA
+2026-10-21,ibkr_usd,Broker IBKR Paper,brokerage,0,buy,nucleo,AGGU,20,100,2000,2,USD,Compra inicial AGGU
+2026-10-21,ibkr_usd,Broker IBKR Paper,brokerage,0,buy,satelites,IUIT,5,90,450,1,USD,Compra inicial IUIT
+2026-10-21,ibkr_usd,Broker IBKR Paper,brokerage,0,buy,satelites,DTLA,5,90,450,1,USD,Compra inicial DTLA
+2026-10-21,ibkr_usd,Broker IBKR Paper,brokerage,0,buy,satelites,IGLN,10,50,500,1,USD,Compra inicial IGLN
+2026-11-05,bank_pen,Cuenta Gastos PEN,checking,1,income,salario,,0,0,7400,0,PEN,Ingreso mensual noviembre
+2026-11-15,bank_pen,Cuenta Gastos PEN,checking,1,expense,alimentacion,,0,0,3700,0,PEN,Gastos mensuales noviembre
+2026-11-20,ibkr_usd,Broker IBKR Paper,brokerage,0,buy,liquidez,IB01,10,100,1000,1,USD,Reserva T-Bills IB01

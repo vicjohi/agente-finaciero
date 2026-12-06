@@ -44,7 +44,7 @@ services:
   sync:
     <<: *base
     profiles: [sync]
-    command: [python, -m, src.jobs.sync]
+    command: [python, -m, src.jobs.sync_market]
     volumes:
       - market_data:/data/market
       - ./config:/app/config:ro
@@ -52,7 +52,7 @@ services:
   ingest:
     <<: *base
     profiles: [ingest]
-    command: [python, -m, src.jobs.ingest]
+    command: [python, -m, src.jobs.ingest_personal]
     volumes:
       - personal_data:/data/personal
       - agent_state:/data/state
