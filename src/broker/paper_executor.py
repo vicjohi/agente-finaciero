@@ -1,0 +1,322 @@
+"""Ejecutor determinista de rebalanceo en Paper Trading con bloqueo estricto."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from src.broker.ibkr_client import (
+    BrokerClient,
+    BrokerOrderAck,
+    BrokerOrderRequest,
+    IBKRGatewayClient,
+    assert_paper_trading_mode,
+)
+from src.db.journal import (
+    log_decision,
+    log_paper_order,
+    log_validator_alerts,
+)
+from src.engine.optimizer import RebalanceOrder, RebalancePlan
+from src.engine.validator import (
+    PolicyAlert,
+    ValidationResult,
+    load_policy,
+    validate_portfolio,
+)
+
+
+@dataclass(frozen=True)
+class PaperExecutionResult:
+    """Resultado consolidado de un intento o ejecución en Paper Trading."""
+
+    approved: bool
+    executed: bool
+    blocked: bool
+    dry_run: bool
+    trading_mode: str
+    reason: str
+    decision_id: int | None
+    validation: ValidationResult
+    submitted_orders: list[BrokerOrderAck] = field(default_factory=list)
+    recorded_order_ids: list[int] = field(default_factory=list)
+
+
+def _compute_order_quantity(
+    order: RebalanceOrder,
+    prices_by_ticker: dict[str, float] | None,
+) -> float:
+    if not prices_by_ticker:
+        return 0.0
+    px = float(prices_by_ticker.get(order.ticker.upper(), 0.0))
+    if px <= 0:
+        return 0.0
+    return round(float(order.amount_base) / px, 4)
+
+
+def _revalidate_plan(
+    plan: RebalancePlan,
+    *,
+    policy: dict[str, Any] | None = None,
+    policy_path: str | Path | None = None,
+) -> ValidationResult:
+    """Revalida obligatoriamente cada orden y las alertas del plan contra politica.yaml."""
+    cfg = policy if policy is not None else load_policy(policy_path)
+    proposed_trades = [
+        {
+            "ticker": order.ticker,
+            "amount_base": order.amount_base,
+            "estimated_cost_base": order.estimated_cost_base,
+            "cost_pct": order.cost_pct,
+        }
+        for order in plan.orders
+    ]
+    recheck = validate_portfolio(
+        policy=cfg,
+        asset_weights=plan.post_weights,
+        target_weights=plan.target_weights,
+        proposed_trades=proposed_trades if proposed_trades else None,
+    )
+
+    combined_alerts: list[PolicyAlert] = list(plan.validation.alerts)
+    seen = {(a.code, a.rule, a.asset, a.message) for a in combined_alerts}
+    for alert in recheck.alerts:
+        key = (alert.code, alert.rule, alert.asset, alert.message)
+        if key not in seen:
+            combined_alerts.append(alert)
+            seen.add(key)
+
+    has_error = any(a.severity == "ERROR" for a in combined_alerts)
+    approved = bool(plan.validation.approved) and bool(recheck.approved) and not has_error
+    summary = dict(plan.validation.summary)
+    summary["error_count"] = sum(1 for a in combined_alerts if a.severity == "ERROR")
+    return ValidationResult(approved=approved, alerts=combined_alerts, summary=summary)
+
+
+def execute_rebalance_plan(
+    plan: RebalancePlan,
+    *,
+    prices_by_ticker: dict[str, float] | None = None,
+    dry_run: bool = True,
+    broker_client: BrokerClient | None = None,
+    journal_db: str | Path | None = None,
+    trading_mode: str | None = None,
+    port: int | None = None,
+    policy: dict[str, Any] | None = None,
+    policy_path: str | Path | None = None,
+    rationale: str = "Ciclo de rebalanceo Paper Trading",
+) -> PaperExecutionResult:
+    """Valida, registra en journal.db y ejecuta (si no es dry_run) órdenes en mode=paper."""
+    # 1. Bloqueo inmediato si no es TRADING_MODE=paper o si se intenta puerto live.
+    resolved_mode = assert_paper_trading_mode(trading_mode=trading_mode, port=port)
+
+    # 2. Validación determinista obligatoria contra politica.yaml.
+    validation = _revalidate_plan(plan, policy=policy, policy_path=policy_path)
+    recorded_ids: list[int] = []
+
+    if not validation.approved:
+        reason = "; ".join(a.message for a in validation.alerts if a.severity == "ERROR") or (
+            "Plan rechazado por el validador determinista."
+        )
+        decision_id = log_decision(
+            journal_db,
+            action="REBALANCE_PAPER",
+            ticker=",".join(o.ticker for o in plan.orders) or "PORTFOLIO",
+            rationale=f"Bloqueado por validador: {reason}",
+            status="rejected",
+            metrics={
+                "dry_run": dry_run,
+                "mode": resolved_mode,
+                "orders_count": len(plan.orders),
+                "total_estimated_cost_base": plan.total_estimated_cost_base,
+            },
+        )
+        log_validator_alerts(journal_db, validation.alerts, decision_id=decision_id)
+
+        for order in plan.orders:
+            qty = _compute_order_quantity(order, prices_by_ticker)
+            oid = log_paper_order(
+                journal_db,
+                mode=resolved_mode,
+                dry_run=dry_run,
+                ticker=order.ticker,
+                bloque=order.bloque,
+                action=order.action,
+                quantity=qty,
+                amount_base=order.amount_base,
+                estimated_cost_base=order.estimated_cost_base,
+                status="blocked_policy",
+                reason=reason,
+                decision_id=decision_id,
+            )
+            recorded_ids.append(oid)
+
+        return PaperExecutionResult(
+            approved=False,
+            executed=False,
+            blocked=True,
+            dry_run=dry_run,
+            trading_mode=resolved_mode,
+            reason=reason,
+            decision_id=decision_id,
+            validation=validation,
+            submitted_orders=[],
+            recorded_order_ids=recorded_ids,
+        )
+
+    # 3. Sin órdenes necesarias.
+    if not plan.orders:
+        decision_id = log_decision(
+            journal_db,
+            action="REBALANCE_PAPER",
+            ticker="PORTFOLIO",
+            rationale=rationale,
+            status="no_action",
+            metrics={
+                "dry_run": dry_run,
+                "mode": resolved_mode,
+                "liquidity_reserved_base": plan.liquidity_reserved_base,
+            },
+        )
+        return PaperExecutionResult(
+            approved=True,
+            executed=False,
+            blocked=False,
+            dry_run=dry_run,
+            trading_mode=resolved_mode,
+            reason="Sin órdenes requeridas.",
+            decision_id=decision_id,
+            validation=validation,
+            submitted_orders=[],
+            recorded_order_ids=[],
+        )
+
+    # 4. Modo dry-run por defecto: registra órdenes propuestas sin enviarlas al bróker.
+    if dry_run:
+        decision_id = log_decision(
+            journal_db,
+            action="REBALANCE_PAPER",
+            ticker=",".join(o.ticker for o in plan.orders),
+            rationale=f"[dry-run] {rationale}",
+            status="dry_run",
+            metrics={
+                "dry_run": True,
+                "mode": resolved_mode,
+                "orders_count": len(plan.orders),
+                "total_estimated_cost_base": plan.total_estimated_cost_base,
+            },
+        )
+        for order in plan.orders:
+            qty = _compute_order_quantity(order, prices_by_ticker)
+            oid = log_paper_order(
+                journal_db,
+                mode=resolved_mode,
+                dry_run=True,
+                ticker=order.ticker,
+                bloque=order.bloque,
+                action=order.action,
+                quantity=qty,
+                amount_base=order.amount_base,
+                estimated_cost_base=order.estimated_cost_base,
+                status="dry_run",
+                reason="Simulación local sin envío al bróker (--dry-run).",
+                decision_id=decision_id,
+            )
+            recorded_ids.append(oid)
+
+        return PaperExecutionResult(
+            approved=True,
+            executed=False,
+            blocked=False,
+            dry_run=True,
+            trading_mode=resolved_mode,
+            reason="Plan aprobado y registrado en modo dry-run (sin envío al bróker).",
+            decision_id=decision_id,
+            validation=validation,
+            submitted_orders=[],
+            recorded_order_ids=recorded_ids,
+        )
+
+    # 5. Ejecución explícita en Paper Trading (--execute).
+    requests: list[tuple[RebalanceOrder, BrokerOrderRequest]] = []
+    for order in plan.orders:
+        qty = _compute_order_quantity(order, prices_by_ticker)
+        if qty <= 0:
+            raise ValueError(
+                f"No hay precio válido para calcular cantidad en {order.ticker} "
+                f"(amount_base={order.amount_base})."
+            )
+        requests.append(
+            (
+                order,
+                BrokerOrderRequest(
+                    ticker=order.ticker,
+                    action=order.action,
+                    quantity=qty,
+                    amount_base=order.amount_base,
+                ),
+            )
+        )
+
+    active_client = (
+        broker_client
+        if broker_client is not None
+        else IBKRGatewayClient(port=port, trading_mode=resolved_mode)
+    )
+
+    submitted_acks: list[BrokerOrderAck] = []
+    active_client.connect()
+    try:
+        for _, req in requests:
+            # Reconfirmación defensiva antes de cada envío.
+            assert_paper_trading_mode(trading_mode=resolved_mode, port=port)
+            ack = active_client.place_order(req)
+            submitted_acks.append(ack)
+    finally:
+        active_client.disconnect()
+
+    decision_id = log_decision(
+        journal_db,
+        action="REBALANCE_PAPER",
+        ticker=",".join(o.ticker for o in plan.orders),
+        rationale=rationale,
+        status="executed_paper",
+        metrics={
+            "dry_run": False,
+            "mode": resolved_mode,
+            "orders_count": len(submitted_acks),
+            "total_estimated_cost_base": plan.total_estimated_cost_base,
+        },
+    )
+
+    for (order, req), ack in zip(requests, submitted_acks):
+        oid = log_paper_order(
+            journal_db,
+            mode=resolved_mode,
+            dry_run=False,
+            ticker=order.ticker,
+            bloque=order.bloque,
+            action=order.action,
+            quantity=req.quantity,
+            amount_base=order.amount_base,
+            estimated_cost_base=order.estimated_cost_base,
+            broker_order_id=ack.broker_order_id,
+            status=ack.status,
+            reason=ack.message or rationale,
+            decision_id=decision_id,
+        )
+        recorded_ids.append(oid)
+
+    return PaperExecutionResult(
+        approved=True,
+        executed=True,
+        blocked=False,
+        dry_run=False,
+        trading_mode=resolved_mode,
+        reason="Órdenes enviadas al gateway en modo paper y registradas en journal.db.",
+        decision_id=decision_id,
+        validation=validation,
+        submitted_orders=submitted_acks,
+        recorded_order_ids=recorded_ids,
+    )

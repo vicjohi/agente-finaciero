@@ -55,6 +55,26 @@ CREATE TABLE IF NOT EXISTS agent_queries (
 
 CREATE INDEX IF NOT EXISTS idx_agent_queries_timestamp
     ON agent_queries (timestamp);
+
+CREATE TABLE IF NOT EXISTS paper_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    decision_id INTEGER REFERENCES decisions(id),
+    mode TEXT NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 1,
+    ticker TEXT NOT NULL,
+    bloque TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    quantity REAL NOT NULL DEFAULT 0.0,
+    amount_base REAL NOT NULL DEFAULT 0.0,
+    estimated_cost_base REAL NOT NULL DEFAULT 0.0,
+    broker_order_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_orders_timestamp
+    ON paper_orders (timestamp);
 """
 
 
@@ -269,3 +289,76 @@ def get_recent_queries(
         }
         for r in rows
     ]
+
+
+def log_paper_order(
+    db_path: str | Path | None = None,
+    *,
+    mode: str,
+    dry_run: bool,
+    ticker: str,
+    action: str,
+    quantity: float,
+    amount_base: float,
+    estimated_cost_base: float = 0.0,
+    bloque: str = "",
+    broker_order_id: str = "",
+    status: str = "dry_run",
+    reason: str = "",
+    decision_id: int | None = None,
+    timestamp: datetime | None = None,
+) -> int:
+    """Registra una orden (dry-run, bloqueada o enviada a paper) en paper_orders."""
+    resolved = init_journal_db(db_path)
+    ts = _utc_iso(timestamp)
+    with _connect_journal(resolved, read_only=False) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO paper_orders (
+                timestamp, decision_id, mode, dry_run, ticker, bloque,
+                action, quantity, amount_base, estimated_cost_base,
+                broker_order_id, status, reason
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                decision_id,
+                mode.strip().lower(),
+                1 if dry_run else 0,
+                ticker.strip().upper(),
+                bloque.strip(),
+                action.strip().upper(),
+                float(quantity),
+                float(amount_base),
+                float(estimated_cost_base),
+                broker_order_id.strip(),
+                status.strip(),
+                reason.strip(),
+            ),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_recent_paper_orders(
+    db_path: str | Path | None = None,
+    *,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Devuelve las órdenes recientes registradas en paper_orders."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    with _connect_journal(resolved, read_only=True) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, timestamp, decision_id, mode, dry_run, ticker, bloque,
+                   action, quantity, amount_base, estimated_cost_base,
+                   broker_order_id, status, reason
+            FROM paper_orders
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+    return [dict(r) for r in rows]
