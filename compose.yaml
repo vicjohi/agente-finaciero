@@ -96,6 +96,16 @@ services:
     profiles: [test]
     command: [python, -m, pytest, -q, -o, cache_dir=/tmp/.pytest_cache]
 
+  backup:
+    <<: *base
+    profiles: [backup]
+    command: [python, -m, src.jobs.backup]
+    volumes:
+      - market_data:/data/market:ro
+      - personal_data:/data/personal:ro
+      - agent_state:/data/state:ro
+      - ./backups:/backups
+
   ollama:
     image: ollama/ollama
     profiles: [local-llm]
