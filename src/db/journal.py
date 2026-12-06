@@ -75,6 +75,40 @@ CREATE TABLE IF NOT EXISTS paper_orders (
 
 CREATE INDEX IF NOT EXISTS idx_paper_orders_timestamp
     ON paper_orders (timestamp);
+
+CREATE TABLE IF NOT EXISTS simulated_portfolios (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    capital_pen REAL NOT NULL,
+    fx_rate REAL NOT NULL,
+    capital_usd REAL NOT NULL,
+    start_date TEXT NOT NULL,
+    allocations_json TEXT NOT NULL,
+    expected_return REAL NOT NULL,
+    expected_volatility REAL NOT NULL,
+    thesis_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open'
+);
+
+CREATE INDEX IF NOT EXISTS idx_simulated_portfolios_created_at
+    ON simulated_portfolios (created_at);
+
+CREATE TABLE IF NOT EXISTS simulation_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    simulation_id INTEGER NOT NULL REFERENCES simulated_portfolios(id),
+    evaluated_at TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    predicted_return REAL NOT NULL,
+    actual_return REAL NOT NULL,
+    return_diff REAL NOT NULL,
+    actual_value_usd REAL NOT NULL,
+    actual_value_pen REAL NOT NULL,
+    attribution_json TEXT NOT NULL,
+    analysis_markdown TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_simulation_reviews_simulation_id
+    ON simulation_reviews (simulation_id);
 """
 
 
@@ -362,3 +396,228 @@ def get_recent_paper_orders(
             (int(limit),),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def create_simulated_portfolio(
+    db_path: str | Path | None = None,
+    *,
+    capital_pen: float,
+    fx_rate: float,
+    capital_usd: float,
+    start_date: str,
+    allocations: list[dict[str, Any]] | dict[str, Any],
+    expected_return: float,
+    expected_volatility: float,
+    thesis_text: str = "",
+    status: str = "open",
+    created_at: datetime | None = None,
+) -> int:
+    """Guarda una cartera simulada en PEN/USD dentro de simulated_portfolios."""
+    resolved = init_journal_db(db_path)
+    ts = _utc_iso(created_at)
+    payload = json.dumps(allocations, ensure_ascii=False, sort_keys=True)
+    with _connect_journal(resolved, read_only=False) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO simulated_portfolios (
+                created_at, capital_pen, fx_rate, capital_usd, start_date,
+                allocations_json, expected_return, expected_volatility, thesis_text, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                float(capital_pen),
+                float(fx_rate),
+                float(capital_usd),
+                str(start_date)[:10],
+                payload,
+                float(expected_return),
+                float(expected_volatility),
+                thesis_text.strip(),
+                status.strip(),
+            ),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_simulated_portfolio(
+    db_path: str | Path | None = None,
+    simulation_id: int = 0,
+) -> dict[str, Any] | None:
+    """Obtiene una simulación de simulated_portfolios por su id."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return None
+    with _connect_journal(resolved, read_only=True) as conn:
+        row = conn.execute(
+            """
+            SELECT id, created_at, capital_pen, fx_rate, capital_usd, start_date,
+                   allocations_json, expected_return, expected_volatility, thesis_text, status
+            FROM simulated_portfolios
+            WHERE id = ?
+            """,
+            (int(simulation_id),),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": int(row["id"]),
+        "created_at": row["created_at"],
+        "capital_pen": float(row["capital_pen"]),
+        "fx_rate": float(row["fx_rate"]),
+        "capital_usd": float(row["capital_usd"]),
+        "start_date": row["start_date"],
+        "allocations": json.loads(row["allocations_json"] or "[]"),
+        "expected_return": float(row["expected_return"]),
+        "expected_volatility": float(row["expected_volatility"]),
+        "thesis_text": row["thesis_text"],
+        "status": row["status"],
+    }
+
+
+def update_simulated_portfolio_status(
+    db_path: str | Path | None = None,
+    simulation_id: int = 0,
+    status: str = "evaluated",
+) -> None:
+    """Actualiza el estado de una simulación existente en simulated_portfolios."""
+    resolved = init_journal_db(db_path)
+    with _connect_journal(resolved, read_only=False) as conn:
+        conn.execute(
+            "UPDATE simulated_portfolios SET status = ? WHERE id = ?",
+            (status.strip(), int(simulation_id)),
+        )
+
+
+def list_simulated_portfolios(
+    db_path: str | Path | None = None,
+    *,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Lista las simulaciones registradas en simulated_portfolios."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    with _connect_journal(resolved, read_only=True) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, created_at, capital_pen, fx_rate, capital_usd, start_date,
+                   allocations_json, expected_return, expected_volatility, thesis_text, status
+            FROM simulated_portfolios
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "created_at": r["created_at"],
+            "capital_pen": float(r["capital_pen"]),
+            "fx_rate": float(r["fx_rate"]),
+            "capital_usd": float(r["capital_usd"]),
+            "start_date": r["start_date"],
+            "allocations": json.loads(r["allocations_json"] or "[]"),
+            "expected_return": float(r["expected_return"]),
+            "expected_volatility": float(r["expected_volatility"]),
+            "thesis_text": r["thesis_text"],
+            "status": r["status"],
+        }
+        for r in rows
+    ]
+
+
+def create_simulation_review(
+    db_path: str | Path | None = None,
+    *,
+    simulation_id: int,
+    end_date: str,
+    predicted_return: float,
+    actual_return: float,
+    return_diff: float,
+    actual_value_usd: float,
+    actual_value_pen: float,
+    attribution: dict[str, Any] | list[dict[str, Any]],
+    analysis_markdown: str,
+    evaluated_at: datetime | None = None,
+) -> int:
+    """Registra una evaluación post-mortem en simulation_reviews."""
+    resolved = init_journal_db(db_path)
+    ts = _utc_iso(evaluated_at)
+    payload = json.dumps(attribution, ensure_ascii=False, sort_keys=True)
+    with _connect_journal(resolved, read_only=False) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO simulation_reviews (
+                simulation_id, evaluated_at, end_date, predicted_return, actual_return,
+                return_diff, actual_value_usd, actual_value_pen, attribution_json, analysis_markdown
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(simulation_id),
+                ts,
+                str(end_date)[:10],
+                float(predicted_return),
+                float(actual_return),
+                float(return_diff),
+                float(actual_value_usd),
+                float(actual_value_pen),
+                payload,
+                analysis_markdown.strip(),
+            ),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_simulation_reviews(
+    db_path: str | Path | None = None,
+    *,
+    simulation_id: int | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Lista las evaluaciones post-mortem registradas en simulation_reviews."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    with _connect_journal(resolved, read_only=True) as conn:
+        if simulation_id is not None:
+            rows = conn.execute(
+                """
+                SELECT id, simulation_id, evaluated_at, end_date, predicted_return, actual_return,
+                       return_diff, actual_value_usd, actual_value_pen, attribution_json, analysis_markdown
+                FROM simulation_reviews
+                WHERE simulation_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(simulation_id), int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, simulation_id, evaluated_at, end_date, predicted_return, actual_return,
+                       return_diff, actual_value_usd, actual_value_pen, attribution_json, analysis_markdown
+                FROM simulation_reviews
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "simulation_id": int(r["simulation_id"]),
+            "evaluated_at": r["evaluated_at"],
+            "end_date": r["end_date"],
+            "predicted_return": float(r["predicted_return"]),
+            "actual_return": float(r["actual_return"]),
+            "return_diff": float(r["return_diff"]),
+            "actual_value_usd": float(r["actual_value_usd"]),
+            "actual_value_pen": float(r["actual_value_pen"]),
+            "attribution": json.loads(r["attribution_json"] or "{}"),
+            "analysis_markdown": r["analysis_markdown"],
+        }
+        for r in rows
+    ]

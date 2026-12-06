@@ -226,8 +226,8 @@ def _escape_sql_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
-def index_documents(
-    paths: list[Path],
+def _upsert_text_entries(
+    entries: list[dict[str, str]],
     *,
     lancedb_path: str | Path | None = None,
     table_name: str = DEFAULT_TABLE_NAME,
@@ -236,7 +236,7 @@ def index_documents(
     overlap: int = 120,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Indexa documentos en LanceDB de forma idempotente usando content_hash."""
+    """Indexa entradas de texto en LanceDB de forma idempotente usando content_hash."""
     load_dotenv()
     import lancedb
 
@@ -262,17 +262,13 @@ def index_documents(
     pending_records: list[dict[str, Any]] = []
     sources_to_replace: list[str] = []
 
-    for raw_path in paths:
-        path = Path(raw_path)
-        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-            continue
-
-        text = read_document_text(path)
+    for entry in entries:
+        text = entry["text"]
         if not text.strip():
             continue
 
+        source = entry["source"]
         content_hash = compute_content_hash(text)
-        source = str(path.resolve())
         prev_hashes = existing_hashes.get(source)
 
         if prev_hashes == {content_hash}:
@@ -289,12 +285,7 @@ def index_documents(
         else:
             stats["indexed"] += 1
 
-        doc_date = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime(
-            "%Y-%m-%d"
-        )
-        category = _infer_category(path)
         vectors = active_embedder.embed(chunks)
-
         for idx, (chunk, vector) in enumerate(zip(chunks, vectors)):
             doc_id = hashlib.sha256(
                 f"{source}:{content_hash}:{idx}".encode("utf-8")
@@ -303,9 +294,9 @@ def index_documents(
                 {
                     "doc_id": doc_id,
                     "source": source,
-                    "filename": path.name,
-                    "category": category,
-                    "doc_date": doc_date,
+                    "filename": entry["filename"],
+                    "category": entry["category"],
+                    "doc_date": entry["doc_date"],
                     "indexed_at": now_iso,
                     "content_hash": content_hash,
                     "chunk_index": idx,
@@ -326,6 +317,85 @@ def index_documents(
         table.add(pending_records)
 
     return stats
+
+
+def index_documents(
+    paths: list[Path],
+    *,
+    lancedb_path: str | Path | None = None,
+    table_name: str = DEFAULT_TABLE_NAME,
+    embedder: TextEmbedder | None = None,
+    chunk_size: int = 800,
+    overlap: int = 120,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Indexa archivos Markdown/PDF/TXT en LanceDB de forma idempotente."""
+    entries: list[dict[str, str]] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
+        text = read_document_text(path)
+        if not text.strip():
+            continue
+        doc_date = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime(
+            "%Y-%m-%d"
+        )
+        entries.append(
+            {
+                "source": str(path.resolve()),
+                "filename": path.name,
+                "category": _infer_category(path),
+                "doc_date": doc_date,
+                "text": text,
+            }
+        )
+    return _upsert_text_entries(
+        entries,
+        lancedb_path=lancedb_path,
+        table_name=table_name,
+        embedder=embedder,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        dry_run=dry_run,
+    )
+
+
+def index_text_document(
+    text: str,
+    *,
+    source: str,
+    filename: str,
+    category: str,
+    doc_date: str | None = None,
+    lancedb_path: str | Path | None = None,
+    table_name: str = DEFAULT_TABLE_NAME,
+    embedder: TextEmbedder | None = None,
+    chunk_size: int = 800,
+    overlap: int = 120,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Indexa un documento en memoria (ej. post-mortem) en LanceDB sin duplicar."""
+    if not _SAFE_CATEGORY_RE.match(category):
+        raise ValueError(f"Categoría inválida para indexación RAG: {category}")
+    resolved_date = (doc_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[:10]
+    return _upsert_text_entries(
+        [
+            {
+                "source": source,
+                "filename": filename,
+                "category": category,
+                "doc_date": resolved_date,
+                "text": text,
+            }
+        ],
+        lancedb_path=lancedb_path,
+        table_name=table_name,
+        embedder=embedder,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        dry_run=dry_run,
+    )
 
 
 def search_documents(

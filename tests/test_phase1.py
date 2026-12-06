@@ -269,3 +269,132 @@ def test_fetch_models_bloquea_cuando_hf_hub_offline_activo(
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     with pytest.raises(RuntimeError, match="HF_HUB_OFFLINE=1"):
         fetch_embedding_model(model_name="BAAI/bge-m3", hf_home=tmp_path)
+
+
+def _make_genai_error(code: int, message: str):
+    from google.genai import errors as genai_errors
+
+    payload = SimpleNamespace(body_segments=[{"error": {"message": message, "status": "ERR"}}])
+    if code >= 500:
+        return genai_errors.ServerError(code, payload)
+    return genai_errors.ClientError(code, payload)
+
+
+class _SequenceModels:
+    def __init__(self, outcomes: list[object]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[dict] = []
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class _SequenceClient:
+    def __init__(self, outcomes: list[object]) -> None:
+        self.models = _SequenceModels(outcomes)
+
+
+def test_llm_ask_reintenta_429_y_503_con_backoff_y_registra_en_exito(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.agent.llm as llm_mod
+
+    journal_db = tmp_path / "journal.db"
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda sec: sleeps.append(sec))
+
+    ok_resp = SimpleNamespace(
+        text="Recuperado tras reintentos",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=40,
+            candidates_token_count=15,
+            total_token_count=55,
+        ),
+    )
+    client = _SequenceClient(
+        [
+            _make_genai_error(503, "Service unavailable"),
+            _make_genai_error(429, "Rate limit exceeded"),
+            ok_resp,
+        ]
+    )
+    fixed_now = datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc)
+
+    reply = ask(
+        "Prueba resiliencia",
+        purpose="retry_ok",
+        db_path=journal_db,
+        budget=1000,
+        client=client,
+        now=fixed_now,
+    )
+
+    assert reply == "Recuperado tras reintentos"
+    assert len(client.models.calls) == 3
+    assert sleeps == [2, 4]
+    assert get_monthly_token_usage(journal_db, year_month="2026-12") == 55
+
+
+def test_llm_ask_falla_tras_agotar_reintentos_sin_registrar_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai import errors as genai_errors
+    import src.agent.llm as llm_mod
+
+    journal_db = tmp_path / "journal.db"
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda sec: sleeps.append(sec))
+
+    client = _SequenceClient([_make_genai_error(503, "Down")] * 4)
+    fixed_now = datetime(2026, 12, 5, 18, 5, tzinfo=timezone.utc)
+
+    with pytest.raises(genai_errors.ServerError):
+        ask(
+            "Fallo persistente",
+            purpose="retry_exhausted",
+            db_path=journal_db,
+            budget=1000,
+            client=client,
+            now=fixed_now,
+        )
+
+    assert len(client.models.calls) == 4
+    assert sleeps == [2, 4, 8]
+    assert get_monthly_token_usage(journal_db, year_month="2026-12") == 0
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403])
+def test_llm_ask_no_reintenta_errores_cliente_no_recuperables(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    from google.genai import errors as genai_errors
+    import src.agent.llm as llm_mod
+
+    journal_db = tmp_path / "journal.db"
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda sec: sleeps.append(sec))
+
+    client = _SequenceClient([_make_genai_error(status_code, "Bad client request")])
+    fixed_now = datetime(2026, 12, 5, 18, 10, tzinfo=timezone.utc)
+
+    with pytest.raises(genai_errors.ClientError):
+        ask(
+            "Error de cliente",
+            purpose="client_error",
+            db_path=journal_db,
+            budget=1000,
+            client=client,
+            now=fixed_now,
+        )
+
+    assert len(client.models.calls) == 1
+    assert sleeps == []
+    assert get_monthly_token_usage(journal_db, year_month="2026-12") == 0

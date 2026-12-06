@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ DEFAULT_JOURNAL_DB = "/data/state/journal.db"
 DEFAULT_MONTHLY_TOKEN_BUDGET = 500_000
 DEFAULT_LLM_MODEL = "gemini-3.8-flash"
 DEFAULT_LLM_MODEL_LIGHT = "gemini-3.5-flash-lite"
+RETRYABLE_STATUS_CODES = frozenset({429, 503})
+RETRY_BACKOFF_SECONDS = (2, 4, 8)
 
 _CREATE_LLM_USAGE_SQL = """
 CREATE TABLE IF NOT EXISTS llm_usage (
@@ -184,6 +187,15 @@ def _build_default_client() -> Any:
     return genai.Client(api_key=api_key)
 
 
+def _is_retryable_genai_error(exc: Exception) -> bool:
+    """Devuelve True solo para errores transitorios 429 o 503 de google.genai.errors."""
+    if isinstance(exc, TokenBudgetExceededError):
+        return False
+    from google.genai import errors as genai_errors
+
+    return isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) in RETRYABLE_STATUS_CODES
+
+
 def ask(
     prompt: str,
     *,
@@ -226,7 +238,15 @@ def ask(
     if system_prompt:
         kwargs["config"] = {"system_instruction": system_prompt}
 
-    response = active_client.models.generate_content(**kwargs)
+    max_retries = len(RETRY_BACKOFF_SECONDS)
+    for attempt in range(max_retries + 1):
+        try:
+            response = active_client.models.generate_content(**kwargs)
+            break
+        except Exception as exc:
+            if not _is_retryable_genai_error(exc) or attempt >= max_retries:
+                raise
+            time.sleep(RETRY_BACKOFF_SECONDS[attempt])
 
     prompt_tokens, completion_tokens, total_tokens = _extract_usage(response)
     record_token_usage(
