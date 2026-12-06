@@ -15,12 +15,7 @@ from src.db.rag import (
 )
 
 DEFAULT_CONFIG_DOC = Path("config/politica_inversion.md")
-DEFAULT_INBOX_DIR = Path("inbox")
-
-
-def _resolve_default_inbox() -> Path:
-    container_inbox = Path("/inbox")
-    return container_inbox if container_inbox.is_dir() else DEFAULT_INBOX_DIR
+DEFAULT_INBOX_DIR = Path("/inbox")
 
 
 def collect_document_paths(
@@ -29,7 +24,7 @@ def collect_document_paths(
 ) -> list[Path]:
     """Reúne la política de inversión y los documentos soportados en inbox/."""
     resolved_config = config_doc if config_doc is not None else DEFAULT_CONFIG_DOC
-    resolved_inbox = inbox_dir if inbox_dir is not None else _resolve_default_inbox()
+    resolved_inbox = inbox_dir if inbox_dir is not None else DEFAULT_INBOX_DIR
 
     paths: list[Path] = []
     if resolved_config.is_file() and resolved_config.suffix.lower() in SUPPORTED_EXTENSIONS:
@@ -57,7 +52,7 @@ def ingest_documents(
     """Indexa los documentos descubiertos en LanceDB sin duplicar registros."""
     load_dotenv()
     cfg_path = Path(config_doc) if config_doc is not None else DEFAULT_CONFIG_DOC
-    inb_path = Path(inbox_dir) if inbox_dir is not None else _resolve_default_inbox()
+    inb_path = Path(inbox_dir) if inbox_dir is not None else DEFAULT_INBOX_DIR
 
     paths = collect_document_paths(config_doc=cfg_path, inbox_dir=inb_path)
     return index_documents(
@@ -79,7 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--inbox",
-        default=str(_resolve_default_inbox()),
+        default=str(DEFAULT_INBOX_DIR),
         help="Directorio inbox con documentos Markdown/PDF/TXT.",
     )
     parser.add_argument(

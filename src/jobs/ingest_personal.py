@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 from src.db.schema import connect_sqlite, init_personal_db, resolve_personal_db_path
 
-DEFAULT_INBOX_DIR = Path("inbox")
+DEFAULT_INBOX_DIR = Path("/inbox")
 DEFAULT_POLICY_PATH = Path("config/politica.yaml")
 
 
