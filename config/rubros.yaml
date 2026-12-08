@@ -1,0 +1,113 @@
+# Catálogo extensible y evolutivo de rubros/sectores para investigación multi-rubro.
+# Separado de config/politica.yaml (universo ejecutable) bajo gobernanza de config/governance_evolucion.yaml.
+schema_version: 1
+updated_at: "2026-12-08"
+
+rubros:
+  renta_variable_global:
+    nombre: Renta Variable Global y Núcleo
+    estado: aprobado_politica
+    etfs_investigacion: [VWRA, IWDA, CSPX, EIMI, EXUS]
+    series_fred: [FEDFUNDS, T10Y2Y, VIXCLS]
+    series_clima: []
+    drivers_causales:
+      macro: [tasas_fed, crecimiento_global, tipo_cambio_usd]
+      politicos: [aranceles_comercio, politica_fiscal_eeuu]
+      climaticos: []
+      masas: [vix, amplitud_mercado, flujos_etfs_globales]
+
+  renta_fija_liquidez:
+    nombre: Renta Fija, Tesoro y Liquidez
+    estado: aprobado_politica
+    etfs_investigacion: [AGGU, IBTA, IB01, DTLA, LQDA]
+    series_fred: [FEDFUNDS, DGS10, DGS2, T10Y2Y, CPIAUCSL]
+    series_clima: []
+    drivers_causales:
+      macro: [curva_rendimientos, inflacion_cpi, spreads_credito]
+      politicos: [techo_deuda_eeuu, emision_tesoro]
+      climaticos: []
+      masas: [posicionamiento_duracion, demanda_refugio]
+
+  tecnologia:
+    nombre: Tecnología y Semiconductores
+    estado: aprobado_politica
+    etfs_investigacion: [IUIT, SMH, QQQM, XLK]
+    series_fred: [DGS10, DFII10, VIXCLS]
+    series_clima: []
+    drivers_causales:
+      macro: [tasas_reales, capex_ia, dolar_dxy]
+      politicos: [controles_exportacion_chips, antimonopolio, subsidios_industrial]
+      climaticos: [sequias_taiwan_fabricacion]
+      masas: [concentracion_megacaps, put_call_nasdaq, sentimiento_retail]
+
+  mineria_metales:
+    nombre: Minería, Cobre y Metales Preciosos
+    estado: investigacion
+    etfs_investigacion: [IGLN, COPX, PICK, GDX]
+    series_fred: [DFII10, CPIAUCSL, DTWEXBGS]
+    series_clima: [ONI_ENSO]
+    drivers_causales:
+      macro: [demanda_china, tasas_reales_oro, ciclo_construccion]
+      politicos: [regalias_mineras, licencias_ambientales, conflictividad_social_latam]
+      climaticos: [lluvias_extremas_andes, sequias_operacion]
+      masas: [posicionamiento_cftc_cobre_oro, flujos_etc_oro]
+
+  energia:
+    nombre: Energía Tradicional y Transición Energética
+    estado: investigacion
+    etfs_investigacion: [XLE, ICLN, TAN, URA]
+    series_fred: [DCOILWTICO, DCOILBRENTEU, CPIAUCSL]
+    series_clima: [ONI_ENSO, HDD_CDD]
+    drivers_causales:
+      macro: [inventarios_crudo, demanda_industrial, costo_capital_renovables]
+      politicos: [decisiones_opep, sanciones_geopoliticas, subsidios_transicion]
+      climaticos: [huracanes_golfo, olas_frio_calor, nivel_embalses_hidro]
+      masas: [especulacion_futuros_wti, rotacion_valor_energia]
+
+  agro_alimentos:
+    nombre: Agronegocios y Alimentos
+    estado: investigacion
+    etfs_investigacion: [MOO, DBA, VEGI]
+    series_fred: [PFOODINDEXM, DCOILWTICO]
+    series_clima: [ONI_ENSO, PRECIP_ANOMALY]
+    drivers_causales:
+      macro: [precio_fertilizantes, costos_flete, demanda_proteina]
+      politicos: [restricciones_exportacion_granos, subsidios_agricolas]
+      climaticos: [el_nino_la_nina, sequias_midwest_sudamerica, heladas]
+      masas: [posicionamiento_cot_granos, panico_seguridad_alimentaria]
+
+  salud:
+    nombre: Salud y Biotecnología
+    estado: investigacion
+    etfs_investigacion: [XLV, IBB, IXJ]
+    series_fred: [CPIAUCSL, VIXCLS]
+    series_clima: []
+    drivers_causales:
+      macro: [gasto_defensivo, tasas_biotecnologia]
+      politicos: [regulacion_precios_medicamentos, aprobaciones_fda]
+      climaticos: [estacionalidad_epidemias]
+      masas: [rotacion_defensiva_risk_off]
+
+  finanzas:
+    nombre: Sector Financiero y Banca
+    estado: investigacion
+    etfs_investigacion: [XLF, KRE, EUFN]
+    series_fred: [T10Y2Y, FEDFUNDS, BAMLH0A0HYM2]
+    series_clima: []
+    drivers_causales:
+      macro: [pendiente_curva_tasas, morosidad_credito, liquidez_bancaria]
+      politicos: [basilea_requisitos_capital, desregulacion_financiera]
+      climaticos: [perdidas_aseguradoras_catastrofes]
+      masas: [panico_depositos, estres_banca_regional]
+
+  defensa_industrial:
+    nombre: Defensa, Aeroespacial e Infraestructura
+    estado: investigacion
+    etfs_investigacion: [ITA, XLI, PAVE]
+    series_fred: [DGS10, INDPRO]
+    series_clima: []
+    drivers_causales:
+      macro: [produccion_industrial, contratos_largo_plazo]
+      politicos: [presupuestos_defensa_otan, conflictos_geopoliticos, leyes_infraestructura]
+      climaticos: [reconstruccion_post_desastres]
+      masas: [momentum_presupuestario, contratos_gobierno]

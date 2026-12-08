@@ -220,6 +220,7 @@ def test_llm_sin_api_key_falla_sin_llamar_red(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     journal_db = tmp_path / "journal.db"
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
         ask("Hola", db_path=journal_db, budget=1000)

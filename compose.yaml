@@ -80,6 +80,20 @@ services:
       TRADING_MODE: ${IBKR_MODE:-paper}
     expose:
       - "4004"
+    networks:
+      - broker_net
+
+  executor:
+    <<: *base
+    profiles: [broker]
+    command: [python, -m, src.jobs.run_paper]
+    networks:
+      - broker_net
+    volumes:
+      - market_data:/data/market:ro
+      - personal_data:/data/personal:ro
+      - agent_state:/data/state
+      - ./config:/app/config:ro
 
   fetch-models:
     <<: *base
@@ -114,9 +128,45 @@ services:
     volumes:
       - ollama:/root/.ollama
 
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    profiles: [analytics]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${TIMESCALE_DB:-fin_analytics}
+      POSTGRES_USER: ${TIMESCALE_USER:-fin_agent}
+      POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:-changeme_local_only}
+      TZ: ${TZ:-UTC}
+    ports:
+      - '127.0.0.1:${TIMESCALE_PORT:-5432}:5432'
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+      - ./sql/timescaledb/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${TIMESCALE_USER:-fin_agent} -d ${TIMESCALE_DB:-fin_analytics}']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  analytics-sync:
+    <<: *base
+    profiles: [analytics]
+    command: [python, -m, src.jobs.sync_timescale]
+    volumes:
+      - market_data:/data/market:ro
+      - ./config:/app/config:ro
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+
 volumes:
   market_data:
   personal_data:
   agent_state:
   hf_cache:
   ollama:
+  timescale_data:
+
+networks:
+  broker_net:
+    internal: true

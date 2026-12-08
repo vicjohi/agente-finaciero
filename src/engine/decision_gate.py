@@ -1,0 +1,340 @@
+"""Control determinista previo a cualquier propuesta. Sin red, sin LLM, falla cerrado."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Sequence
+
+import yaml
+
+from src.db.schema import connect_sqlite
+
+DEFAULT_DECISION_CONFIG_PATH = Path("config/decision.yaml")
+
+BLOQUEADO = "BLOQUEADO"
+REPONER_LIQUIDEZ = "REPONER_LIQUIDEZ"
+NO_ACTUAR = "NO_ACTUAR"
+PROPONER = "PROPONER"
+
+
+@dataclass(frozen=True)
+class DecisionInput:
+    """Entradas deterministas para evaluar frescura, calidad, liquidez y reglas."""
+
+    as_of: date
+    price_dates: dict[str, date | None]
+    required_tickers: tuple[str, ...]
+    fx_date: date | None
+    personal_date: date | None
+    liquidity_months: float | None
+    max_drift: float | None
+    contribution: float
+    estimated_cost_pct: float | None
+    validator_approved: bool
+    simulation_done: bool
+    projected_liquidity_months: float | None = None
+    data_quality_errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DecisionResult:
+    """Resultado cerrado del gate de decisión."""
+
+    status: str
+    reasons: tuple[str, ...]
+
+
+def load_decision_thresholds(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Carga los umbrales de frescura y calidad desde config/decision.yaml."""
+    path = Path(config_path or DEFAULT_DECISION_CONFIG_PATH)
+    if not path.is_file():
+        raise FileNotFoundError(f"No existe archivo de umbrales en '{path}'.")
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict) or "max_antiguedad_dias" not in data:
+        raise ValueError(f"Estructura inválida en '{path}': falta 'max_antiguedad_dias'.")
+    return data
+
+
+def _valid(x: Any) -> bool:
+    return (
+        not isinstance(x, bool)
+        and isinstance(x, (int, float))
+        and math.isfinite(x)
+        and x >= 0
+    )
+
+
+def _stale(label: str, when: date | None, as_of: date, max_days: int) -> str | None:
+    if when is None:
+        return f"{label}: sin fecha"
+    age = (as_of - when).days
+    if age < 0:
+        return f"{label}: fecha posterior al corte (look-ahead)"
+    if age > max_days:
+        return f"{label}: {age} días de antigüedad (máximo {max_days})"
+    return None
+
+
+def _parse_iso_date(raw: Any) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    txt = str(raw).strip()[:10]
+    if not txt:
+        return None
+    return date.fromisoformat(txt)
+
+
+def validate_market_data_quality(
+    market_db_path: str | Path,
+    tickers: Sequence[str],
+    *,
+    base_currency: str = "USD",
+    fx_currencies: set[str] | None = None,
+    thresholds: dict[str, Any] | None = None,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Verifica reglas 3–5 de data-quality-gate en market.db (:ro)."""
+    path = Path(market_db_path)
+    norm_tickers = [str(t).strip().upper() for t in tickers if str(t).strip()]
+    base_ccy = str(base_currency or "USD").strip().upper()
+    cfg = thresholds or {}
+    quality_cfg = cfg.get("calidad_datos") or {}
+    max_jump = float(quality_cfg.get("max_salto_diario_pct", 0.35))
+    min_obs = int(quality_cfg.get("min_observaciones_metrica", 2))
+
+    price_dates: dict[str, date | None] = {t: None for t in norm_tickers}
+    errors: list[str] = []
+
+    if not path.is_file():
+        return {
+            "price_dates": price_dates,
+            "fx_date": None,
+            "errors": (f"market.db no existe en '{path}'",),
+        }
+
+    cutoff_iso = as_of.isoformat() if as_of is not None else None
+    seen_currencies: set[str] = set()
+
+    with connect_sqlite(path, read_only=True) as conn:
+        for ticker in norm_tickers:
+            params: list[Any] = [ticker]
+            date_filter = ""
+            if cutoff_iso is not None:
+                date_filter = "AND date <= ?"
+                params.append(cutoff_iso)
+
+            rows = conn.execute(
+                f"""
+                SELECT date, close, adj_close, currency
+                FROM prices_daily
+                WHERE ticker = ? {date_filter}
+                ORDER BY date ASC
+                """,
+                params,
+            ).fetchall()
+
+            if not rows:
+                errors.append(f"precio {ticker}: sin registros disponibles")
+                continue
+
+            valid_series: list[float] = []
+            latest_dt: date | None = None
+            for row in rows:
+                row_dt = _parse_iso_date(row["date"])
+                if row_dt is not None and (latest_dt is None or row_dt > latest_dt):
+                    latest_dt = row_dt
+
+                px_raw = row["adj_close"] if row["adj_close"] is not None else row["close"]
+                if px_raw is None or isinstance(px_raw, bool):
+                    errors.append(f"precio {ticker}: valor nulo o inválido en {row['date']}")
+                    continue
+                px = float(px_raw)
+                if not math.isfinite(px) or px <= 0:
+                    errors.append(f"precio {ticker}: valor <= 0 o no finito en {row['date']}")
+                    continue
+
+                ccy = str(row["currency"] or "").strip().upper()
+                if not ccy:
+                    errors.append(f"precio {ticker}: moneda desconocida en {row['date']}")
+                else:
+                    seen_currencies.add(ccy)
+
+                if valid_series:
+                    prev_px = valid_series[-1]
+                    daily_ret = abs((px / prev_px) - 1.0)
+                    if daily_ret > max_jump:
+                        errors.append(
+                            f"precio {ticker}: salto diario anómalo ({daily_ret:.1%}) en {row['date']}"
+                        )
+                valid_series.append(px)
+
+            price_dates[ticker] = latest_dt
+            if len(valid_series) < min_obs:
+                errors.append(
+                    f"precio {ticker}: historia insuficiente ({len(valid_series)} < {min_obs})"
+                )
+
+        # Regla 4: verificar disponibilidad de FX para monedas distintas de moneda_base.
+        fx_params: list[Any] = []
+        fx_filter = "WHERE date <= ?" if cutoff_iso is not None else ""
+        if cutoff_iso is not None:
+            fx_params.append(cutoff_iso)
+
+        fx_rows = conn.execute(
+            f"SELECT base_currency, quote_currency, MAX(date) AS max_date FROM fx_rates {fx_filter} GROUP BY base_currency, quote_currency",
+            fx_params,
+        ).fetchall()
+
+    fx_date: date | None = None
+    available_fx_pairs: set[tuple[str, str]] = set()
+    for row in fx_rows:
+        b = str(row["base_currency"] or "").strip().upper()
+        q = str(row["quote_currency"] or "").strip().upper()
+        available_fx_pairs.add((b, q))
+        dt = _parse_iso_date(row["max_date"])
+        if dt is not None and (fx_date is None or dt > fx_date):
+            fx_date = dt
+
+    ref_currencies = {str(c).strip().upper() for c in (fx_currencies or set()) if str(c).strip()}
+    foreign_currencies = {c for c in seen_currencies if c != base_ccy}
+    for ccy in sorted(foreign_currencies):
+        has_market_fx = (ccy, base_ccy) in available_fx_pairs or (
+            base_ccy,
+            ccy,
+        ) in available_fx_pairs
+        has_ref_fx = ccy in ref_currencies
+        if not has_market_fx and not has_ref_fx:
+            errors.append(f"tipo de cambio {ccy}/{base_ccy}: no disponible")
+
+    # Si todas las monedas coinciden con moneda_base y no hay FX extranjero requerido, usar latest price date como fx_date.
+    if not foreign_currencies and fx_date is None:
+        valid_dates = [d for d in price_dates.values() if d is not None]
+        fx_date = max(valid_dates) if valid_dates else None
+
+    return {
+        "price_dates": price_dates,
+        "fx_date": fx_date,
+        "errors": tuple(dict.fromkeys(errors)),
+    }
+
+
+def evaluate(
+    data: DecisionInput,
+    policy: dict[str, Any],
+    thresholds: dict[str, Any],
+) -> DecisionResult:
+    """Evalúa frescura, calidad, liquidez (Opción A), bandas, validador y simulación."""
+    limits = thresholds["max_antiguedad_dias"]
+    problems: list[str | None] = [
+        _stale(f"precio {t}", data.price_dates.get(t), data.as_of, int(limits["precios"]))
+        for t in data.required_tickers
+    ]
+    problems.append(_stale("tipo de cambio", data.fx_date, data.as_of, int(limits["fx"])))
+    problems.append(_stale("datos personales", data.personal_date, data.as_of, int(limits["personal"])))
+    if not data.required_tickers:
+        problems.append("no hay tickers que evaluar")
+
+    numeric_checks: list[tuple[str, Any]] = [
+        ("liquidity_months", data.liquidity_months),
+        ("max_drift", data.max_drift),
+        ("contribution", data.contribution),
+        ("estimated_cost_pct", data.estimated_cost_pct),
+    ]
+    if data.projected_liquidity_months is not None:
+        numeric_checks.append(("projected_liquidity_months", data.projected_liquidity_months))
+
+    for name, val in numeric_checks:
+        if not _valid(val):
+            problems.append(f"{name}: ausente o inválido")
+
+    for err in data.data_quality_errors:
+        if str(err).strip():
+            problems.append(str(err).strip())
+
+    clean_problems = tuple(dict.fromkeys(p for p in problems if p))
+    if clean_problems:
+        return DecisionResult(BLOQUEADO, clean_problems)
+
+    # Opción A: si hay projected_liquidity_months (tras reservar déficit con el aporte),
+    # se exige alcanzar liquidez_meses_gasto antes de proponer compras de riesgo.
+    effective_liquidity = (
+        float(data.projected_liquidity_months)
+        if data.projected_liquidity_months is not None
+        else float(data.liquidity_months)
+    )
+    if effective_liquidity < float(policy["liquidez_meses_gasto"]):
+        return DecisionResult(REPONER_LIQUIDEZ, ("liquidez bajo el mínimo de la política",))
+
+    if float(data.contribution) == 0.0 and float(data.max_drift) <= float(policy["banda_rebalanceo"]):
+        return DecisionResult(NO_ACTUAR, ("dentro de banda y sin aporte nuevo",))
+
+    failures: list[str] = []
+    if data.validator_approved is not True:
+        failures.append("validator.py no aprobó")
+    if data.simulation_done is not True:
+        failures.append("falta la simulación pre-orden")
+    if float(data.estimated_cost_pct) > float(policy["costo_operacion_max_pct"]):
+        failures.append("costo estimado sobre el máximo")
+    if failures:
+        return DecisionResult(BLOQUEADO, tuple(failures))
+
+    return DecisionResult(PROPONER, ("requiere confirmación humana",))
+
+
+def canonical_orders_for_hash(
+    orders: Sequence[Any],
+    prices_by_ticker: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Convierte órdenes de rebalanceo en lista canónica determinista para hashing."""
+    canonical: list[dict[str, Any]] = []
+    px_map = {str(k).upper(): float(v) for k, v in (prices_by_ticker or {}).items()}
+    for order in orders:
+        if isinstance(order, dict):
+            ticker = str(order.get("ticker", "")).strip().upper()
+            action = str(order.get("action") or order.get("side") or "").strip().upper()
+            amount_base = round(float(order.get("amount_base", 0.0)), 4)
+            qty = order.get("quantity")
+            if qty is None:
+                px = px_map.get(ticker, 0.0)
+                qty = round(amount_base / px, 4) if px > 0 else 0.0
+            else:
+                qty = round(float(qty), 4)
+        else:
+            ticker = str(getattr(order, "ticker", "")).strip().upper()
+            action = str(getattr(order, "action", "")).strip().upper()
+            amount_base = round(float(getattr(order, "amount_base", 0.0)), 4)
+            px = px_map.get(ticker, 0.0)
+            qty = round(amount_base / px, 4) if px > 0 else 0.0
+        canonical.append(
+            {
+                "ticker": ticker,
+                "action": action,
+                "amount_base": amount_base,
+                "quantity": qty,
+            }
+        )
+    return canonical
+
+
+def proposal_hash(orders: list[dict[str, Any]]) -> str:
+    """Identifica exactamente las órdenes que la persona revisó."""
+    canonical = sorted(json.dumps(o, sort_keys=True, allow_nan=False) for o in orders)
+    return hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()
+
+
+def can_execute(
+    result: DecisionResult,
+    orders: list[dict[str, Any]],
+    confirmed_hash: str | None,
+) -> bool:
+    """Devuelve True solo si hay órdenes, el gate está en PROPONER y el hash coincide."""
+    return bool(orders) and result.status == PROPONER and confirmed_hash == proposal_hash(orders)

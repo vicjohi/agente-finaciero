@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from dotenv import load_dotenv
 
@@ -20,7 +21,15 @@ from src.db.schema import (
     resolve_market_db_path,
     resolve_personal_db_path,
 )
+from src.engine.decision_gate import (
+    DEFAULT_DECISION_CONFIG_PATH,
+    DecisionInput,
+    evaluate as evaluate_decision_gate,
+    load_decision_thresholds,
+    validate_market_data_quality,
+)
 from src.engine.optimizer import compute_rebalance_plan
+from src.engine.simulator import simulate_from_market_db
 from src.engine.validator import load_policy
 
 DEFAULT_POLICY_PATH = Path("config/politica.yaml")
@@ -80,6 +89,9 @@ def run_paper_cycle(
     ibkr_host: str | None = None,
     ibkr_port: int | None = None,
     client_id: int = 1,
+    as_of: date | None = None,
+    confirmed_hash: str | None = None,
+    decision_config_path: str | Path | None = None,
 ) -> PaperExecutionResult:
     """Lee personal.db y market.db en :ro, calcula rebalanceo y ejecuta en mode=paper."""
     load_dotenv()
@@ -102,8 +114,14 @@ def run_paper_cycle(
             """
         ).fetchall()
         liq_row = conn.execute(
-            "SELECT liquidez_total_base, gasto_mensual_promedio_base FROM v_liquidez_meses"
+            "SELECT liquidez_total_base, gasto_mensual_promedio_base, meses_liquidez FROM v_liquidez_meses"
         ).fetchone()
+        max_pos_date = conn.execute("SELECT MAX(as_of_date) FROM positions").fetchone()[0]
+        max_cash_date = conn.execute("SELECT MAX(as_of_date) FROM cash_balances").fetchone()[0]
+        max_tx_date = conn.execute("SELECT MAX(date) FROM transactions").fetchone()[0]
+        fx_ref_rows = conn.execute(
+            "SELECT currency, as_of_date FROM fx_reference WHERE as_of_date != '1970-01-01'"
+        ).fetchall()
 
     positions_base: dict[str, float] = {}
     fallback_prices: dict[str, float] = {}
@@ -133,6 +151,9 @@ def run_paper_cycle(
     monthly_expense = (
         float(liq_row["gasto_mensual_promedio_base"]) if liq_row is not None else None
     )
+    current_liq_months = (
+        float(liq_row["meses_liquidez"]) if liq_row is not None else None
+    )
 
     plan = compute_rebalance_plan(
         positions_base=positions_base,
@@ -143,6 +164,95 @@ def run_paper_cycle(
         fee_pct=fee_pct,
         allow_sells=allow_sells,
         policy=policy,
+    )
+
+    effective_as_of = as_of or date.today()
+    try:
+        thresholds = load_decision_thresholds(
+            decision_config_path or DEFAULT_DECISION_CONFIG_PATH
+        )
+    except FileNotFoundError:
+        thresholds = {
+            "max_antiguedad_dias": {"precios": 5, "fx": 5, "personal": 35},
+            "calidad_datos": {"max_salto_diario_pct": 0.35, "min_observaciones_metrica": 2},
+        }
+
+    base_ccy = str(policy.get("moneda_base", "USD")).upper()
+    ref_ccys = {str(r["currency"]).upper() for r in fx_ref_rows}
+    quality_info = validate_market_data_quality(
+        resolved_market,
+        all_tickers,
+        base_currency=base_ccy,
+        fx_currencies=ref_ccys,
+        thresholds=thresholds,
+        as_of=effective_as_of,
+    )
+
+    fx_dt = quality_info["fx_date"]
+    if fx_dt is None:
+        fx_ref_dates = [str(r["as_of_date"])[:10] for r in fx_ref_rows if r["as_of_date"]]
+        if fx_ref_dates:
+            fx_dt = date.fromisoformat(max(fx_ref_dates))
+    personal_dates = [
+        str(d)[:10] for d in (max_pos_date, max_cash_date, max_tx_date) if d and str(d).strip()
+    ]
+    personal_dt = date.fromisoformat(max(personal_dates)) if personal_dates else None
+
+    projected_liq_months: float | None = None
+    if liq_base is not None and monthly_expense is not None and monthly_expense > 0:
+        projected_liq_months = (liq_base + plan.liquidity_reserved_base) / monthly_expense
+
+    drifts = [
+        abs(plan.current_weights.get(t, 0.0) - plan.target_weights.get(t, 0.0))
+        for t in set(plan.current_weights) | set(plan.target_weights)
+    ]
+    max_drift = max(drifts) if drifts else 0.0
+    est_cost_pct = max((o.cost_pct for o in plan.orders), default=0.0)
+
+    simulation_done = False
+    sim_summary: dict[str, Any] | None = None
+    if plan.orders and resolved_market.is_file() and not quality_info["errors"]:
+        try:
+            sim_res = simulate_from_market_db(
+                resolved_market,
+                target_weights=resolved_targets,
+                fees=fee_pct,
+                policy_path=policy_path or DEFAULT_POLICY_PATH,
+                rebalance_freq="M",
+            )
+            simulation_done = True
+            sim_summary = {
+                "start_date": sim_res.start_date,
+                "end_date": sim_res.end_date,
+                "total_return": sim_res.total_return,
+                "cagr": sim_res.cagr,
+                "max_drawdown": sim_res.max_drawdown,
+                "sharpe_ratio": sim_res.sharpe_ratio,
+                "benchmark_return": sim_res.benchmark_return,
+            }
+        except Exception:
+            simulation_done = False
+    elif not plan.orders:
+        simulation_done = True
+
+    gate_result = evaluate_decision_gate(
+        DecisionInput(
+            as_of=effective_as_of,
+            price_dates=quality_info["price_dates"],
+            required_tickers=tuple(all_tickers),
+            fx_date=fx_dt,
+            personal_date=personal_dt,
+            liquidity_months=current_liq_months,
+            max_drift=max_drift,
+            contribution=float(contribution_base),
+            estimated_cost_pct=est_cost_pct,
+            validator_approved=bool(plan.validation.approved),
+            simulation_done=simulation_done,
+            projected_liquidity_months=projected_liq_months,
+            data_quality_errors=quality_info["errors"],
+        ),
+        policy,
+        thresholds,
     )
 
     active_client = broker_client
@@ -163,6 +273,10 @@ def run_paper_cycle(
         trading_mode=resolved_mode,
         port=ibkr_port,
         policy=policy,
+        decision_result=gate_result,
+        confirmed_hash=confirmed_hash,
+        simulation_summary=sim_summary,
+        require_gate=True,
     )
 
 
@@ -196,6 +310,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ibkr-host", default=None)
     parser.add_argument("--ibkr-port", type=int, default=None)
     parser.add_argument("--client-id", type=int, default=1)
+    parser.add_argument("--as-of", default=None, help="Fecha de corte YYYY-MM-DD.")
+    parser.add_argument(
+        "--confirm-hash",
+        default=None,
+        help="Hash SHA-256 de confirmación obtenido en --dry-run (obligatorio con --execute).",
+    )
+    parser.add_argument(
+        "--decision-config",
+        default=str(DEFAULT_DECISION_CONFIG_PATH),
+        help="Ruta a config/decision.yaml.",
+    )
     return parser
 
 
@@ -207,6 +332,7 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     dry_run = not bool(args.execute)
+    parsed_as_of = date.fromisoformat(args.as_of[:10]) if args.as_of else None
 
     try:
         result = run_paper_cycle(
@@ -223,6 +349,9 @@ def main(
             ibkr_host=args.ibkr_host,
             ibkr_port=args.ibkr_port,
             client_id=args.client_id,
+            as_of=parsed_as_of,
+            confirmed_hash=args.confirm_hash,
+            decision_config_path=args.decision_config,
         )
     except LiveTradingBlockedError as exc:
         print(f"[run-paper] BLOQUEADO | {exc}")
@@ -231,8 +360,10 @@ def main(
     print(
         "[run-paper] "
         f"mode={result.trading_mode} dry_run={result.dry_run} "
+        f"decision_status={result.decision_status} "
         f"approved={result.approved} executed={result.executed} "
-        f"blocked={result.blocked} orders={len(result.recorded_order_ids)}"
+        f"blocked={result.blocked} orders={len(result.recorded_order_ids)} "
+        f"proposal_hash={result.proposal_hash}"
     )
     print(f"[run-paper] {result.reason}")
     return 2 if result.blocked else 0

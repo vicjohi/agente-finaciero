@@ -23,6 +23,7 @@ RUN useradd -m -u 10001 app \
 WORKDIR /app
 
 COPY config ./config
+COPY sql ./sql
 COPY src ./src
 COPY tests ./tests
 

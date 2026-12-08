@@ -14,7 +14,7 @@
 ## 2. Qué aporta Docker y qué no
 
 * **Aporta:** entorno idéntico entre tu PC local y el futuro VPS (`torch` y `sentence-transformers` son delicados con las versiones), aislamiento del sistema, privilegios mínimos por tarea, integración limpia con `ib-gateway` y pruebas repetibles.
-* **No aporta:** no reduce tokens, no impide enviar datos sensibles a la API si el código lo hace y no hace falta levantar Postgres ni Redis, porque SQLite y LanceDB son archivos locales.
+* **No aporta:** no reduce tokens, no impide enviar datos sensibles a la API si el código lo hace y no hace falta levantar Redis ni servicios administrados de pago; el núcleo transaccional corre en SQLite y LanceDB, y PostgreSQL + TimescaleDB entra solo como capa analítica opcional en Docker propio (perfil `analytics` en Fase 8).
 
 ## 3. Arquitectura y comunicación con bolsas
 
@@ -29,7 +29,8 @@ Un agente personal no se conecta directamente a bolsas (NYSE, Nasdaq, LSE, BVL);
 | `sync` | Precios (`yfinance`) y macro (`FRED`) | Tarea programada (PC o VPS) | Escribe solo `market` |
 | `ingest` | Documentos y extractos bancarios/bróker local | Bajo demanda | Escribe `personal` y `state`; `inbox` en `:ro` |
 | `watcher` | Monitoreo de bandas de rebalanceo y alertas | Al prender PC / 24/7 en VPS (`unless-stopped`) | `market` y `personal` en `:ro` |
-| `ib-gateway` | Puente API a bolsas vía Interactive Brokers | Perfil `broker` (por defecto `TRADING_MODE=paper`) | Sin acceso a tus bases SQLite |
+| `executor` | Ejecución segura en Paper Trading (`decision_gate` + `validator`) | Bajo demanda (`broker`) | `market` y `personal` en `:ro`; `state` en lectura/escritura; red `broker_net` |
+| `ib-gateway` | Puente API a bolsas vía Interactive Brokers | Perfil `broker` (por defecto `TRADING_MODE=paper`) | Sin acceso a tus bases SQLite; red `broker_net` |
 | `fetch-models` | Descarga los embeddings una vez | Una vez | Escribe solo `hf_cache` |
 | `test` | `pytest` sin datos reales | Bajo demanda | Ninguno |
 | `ollama` (opcional) | LLM local | Perfil `local-llm` | Volumen propio |
@@ -59,28 +60,32 @@ fin-agent/
 ├── backups/                 # fuera de git (copias cifradas con age/gpg)
 ├── src/
 │   ├── db/
-│   │   ├── schema.sql          # tablas, restricciones UNIQUE y vistas v_*
-│   │   ├── connection.py       # conexiones y sqlite3 set_authorizer()
-│   │   └── vector_store.py     # LanceDB + lazy loading de bge-m3
+│   │   ├── schema.py           # tablas, restricciones UNIQUE, vistas v_* y :ro
+│   │   ├── journal.py          # decisiones, alertas, paper_orders, simulaciones e hipótesis
+│   │   ├── rag.py              # LanceDB + lazy loading de bge-m3
+│   │   └── timescale.py        # sincronización :ro hacia TimescaleDB y mapas de calor
 │   ├── engine/
-│   │   ├── market_data.py
-│   │   ├── cashflow.py
-│   │   ├── rebalance.py
+│   │   ├── decision_gate.py    # calidad de datos, estado previo y proposal_hash/can_execute
+│   │   ├── optimizer.py        # rebalanceo y métricas PyPortfolioOpt
 │   │   ├── simulator.py        # simulación pre-orden (vectorbt + costos + estrés)
-│   │   ├── validator.py
-│   │   └── metrics.py
+│   │   ├── simulation_lab.py   # laboratorio PEN->USD, post-mortem y benchmark/no-actuar
+│   │   └── validator.py
 │   ├── broker/
-│   │   └── ibkr_client.py      # conexión ib_async (paper por defecto, solo con confirmación)
+│   │   ├── ibkr_client.py      # conexión ib_async (paper por defecto, puertos 4002/4004/7497)
+│   │   └── paper_executor.py   # valida, exige can_execute y registra en paper_orders
 │   ├── agent/
-│   │   ├── llm.py              # única puerta al LLM y registro de tokens
-│   │   ├── tools.py            # herramientas con delimitadores anti-inyección
-│   │   └── main.py
+│   │   ├── llm.py              # única puerta al LLM (gemini | ollama | hybrid) y llm_usage
+│   │   ├── orchestrator.py     # estado :ro + gate + RAG en <fuente_referencia> + llm.ask()
+│   │   └── hybrid_review.py    # hipótesis local (Ollama) + crítica (Gemini) + RAG
 │   └── jobs/
-│       ├── sync.py
-│       ├── ingest.py           # deduplicación por tx_hash y modo --dry-run
+│       ├── sync_market.py
+│       ├── ingest_personal.py  # deduplicación por tx_hash y modo --dry-run
+│       ├── run_paper.py        # flujo dry-run -> --execute --confirm-hash (perfil broker)
+│       ├── sim_lab.py
+│       ├── review_hypothesis.py
+│       ├── sync_timescale.py
 │       ├── watcher.py          # alertas de desvío de bandas (Telegram/consola)
-│       ├── review_journal.py
-│       ├── backup.py           # SQLite Backup API + cifrado automático
+│       ├── backup.py           # SQLite Backup API + cifrado age
 │       └── fetch_models.py
 └── tests/
 ```
@@ -91,18 +96,21 @@ fin-agent/
 
 ```text
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.5.1+cpu
+torch==2.6.0+cpu
 sentence-transformers==3.3.1
 google-genai==1.5.0
 lancedb==0.17.0
+pyarrow==18.1.0
 pandas==2.2.3
-yfinance==0.2.50
+yfinance==1.8.0
 fredapi==0.5.2
 pyportfolioopt==1.5.6
 vectorbt==0.26.2
 ib-async==1.0.3
 pyyaml==6.0.2
 python-dotenv==1.0.1
+pyrage==1.4.0
+psycopg[binary]==3.2.6
 pytest==8.3.4
 ```
 
@@ -345,7 +353,7 @@ Cuando el sistema haya demostrado valor real en tu PC local, migra a un VPS Linu
 
 ## 8. Riesgos y mitigaciones
 
-* **Ejecución accidental con dinero real:** `agent` no tiene acceso a `ib-gateway`; `IBKR_MODE` arranca en `paper`; toda orden pasa por `simulator.py`, `validator.py` y confirmación humana.
+* **Ejecución accidental con dinero real:** `agent` no tiene acceso de red a `ib-gateway` (aislado en `broker_net` junto a `executor`); `IBKR_MODE` arranca en `paper`; toda orden pasa por `decision_gate.py` (`can_execute` + `proposal_hash`), `simulator.py`, `validator.py` y confirmación humana.
 * **Fuga de datos sensibles a la API:** enviar solo agregados; clasificar con reglas locales; usar créditos de pago en AI Studio.
 * **Inyección de instrucciones:** delimitadores `<fuente_referencia>`, `set_authorizer()` en SQLite y mínimo privilegio por contenedor.
 * **Duplicación de extractos:** `tx_hash` determinista con `UNIQUE` y verificación con `--dry-run`.
@@ -370,4 +378,29 @@ docker compose run --rm agent
 docker compose run --rm simulator
 docker compose --profile always-on up -d        # watcher al iniciar el PC
 docker compose --profile broker up -d           # ib-gateway en modo paper
+```
+
+---
+
+### Fase 8: Capa Analítica TimescaleDB, Agente Híbrido y Evolución de Skills
+
+Extensión modular de bajo costo (100% *self-hosted* en Docker) para convertir a `fin-agent` en un investigador multi-rubro capaz de generar mapas de calor, cruzar señales macro/políticas/climáticas/masas y evolucionar sus propios skills y catálogos bajo gobernanza explícita:
+
+1. **Capa analítica PostgreSQL + TimescaleDB en Docker propio (perfil `analytics`):**
+   - Servicio `timescaledb` (`timescale/timescaledb:latest-pg16`) expuesto solo en `127.0.0.1:5432` con volumen `timescale_data` e inicialización automática vía `sql/timescaledb/init.sql` (`sector_prices`, `exogenous_series`, `crowd_sentiment`, `event_catalysts`, *continuous aggregate* `cagg_sector_daily` y vistas `v_sector_heatmap` / `v_cross_domain_signals`).
+   - Servicio `analytics-sync` (`python -m src.jobs.sync_timescale`) que lee `market.db` en `:ro` y sincroniza precios y tipo de cambio de forma idempotente hacia TimescaleDB. `personal.db` **nunca** se replica a TimescaleDB (mínimo privilegio y privacidad).
+   - SQLite (`market.db`, `personal.db`, `journal.db`) mantiene `PRAGMA journal_mode=DELETE;` y compatibilidad `:ro`.
+
+2. **Agente híbrido Local (Ollama) + Revisor Externo (Gemini) + RAG:**
+   - Puerta única en `src/agent/llm.py` (`LLM_PROVIDER=hybrid`): Ollama genera borradores/hipótesis locales a costo \$0 en tokens (`ollama:*`, excluidos del corte `MONTHLY_TOKEN_BUDGET`) y Gemini actúa como auditor crítico selectivo (`src/agent/hybrid_review.py`, `src/jobs/review_hypothesis.py`), destilando el consenso en `journal.db` (`hypothesis_reviews`) y LanceDB (`hipotesis_verificada` / `hipotesis_local`).
+
+3. **Evolución gobernada de skills y catálogos (`config/governance_evolucion.yaml` y `config/rubros.yaml`):**
+   - **Nivel 1 (Autónomo):** sincronización idempotente de datos en `market.db`/TimescaleDB, cálculo de mapas de calor, registros en `journal.db` y lecciones/hipótesis en LanceDB.
+   - **Nivel 2 (Propuesta validada por evidencia + tests):** actualización de `config/rubros.yaml`, `.agents/skills/*/SKILL.md` y playbooks sectoriales cuando existan evidencias repetidas en post-mortems/revisiones híbridas y la suite `docker compose run --rm test` pase en verde.
+   - **Nivel 3 (Confirmación humana obligatoria):** modificación de límites de riesgo en `config/politica.yaml`, reglas estructurales en `AGENTS.md`, cambio de `IBKR_MODE` y cualquier orden real.
+
+```bash
+# Levantar capa analítica TimescaleDB y sincronizar desde market.db (:ro)
+docker compose --profile analytics up -d timescaledb
+docker compose --profile analytics run --rm analytics-sync
 ```

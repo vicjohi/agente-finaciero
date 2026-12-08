@@ -9,7 +9,7 @@ Skill reutilizable para todo desarrollo o modificación del motor financiero det
 
 ## Cuándo usarlo
 
-- Al crear o modificar módulos en `src/engine/` (`market_data.py`, `cashflow.py`, `rebalance.py`, `simulator.py`, `validator.py`, `metrics.py`).
+- Al crear o modificar módulos en `src/engine/` (`validator.py`, `optimizer.py`, `simulator.py`, `simulation_lab.py`, `decision_gate.py`).
 - Al actualizar reglas, límites o universo de activos en `config/politica.yaml` y `config/politica_inversion.md`.
 - Al agregar pruebas de validación de política, comisiones, spread o simulaciones pre-orden.
 

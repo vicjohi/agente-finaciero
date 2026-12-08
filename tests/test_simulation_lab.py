@@ -173,6 +173,14 @@ def test_evaluate_simulation_postmortem_e_indexacion_rag(
         review.actual_return - review.predicted_return, abs=1e-5
     )
     assert review.fx_return_on_pen == pytest.approx((0.2680 / 0.2600) - 1.0, abs=1e-5)
+    assert review.attribution["benchmark_return_usd"] == pytest.approx(
+        review.actual_return, abs=2e-3
+    )
+    assert review.attribution["excess_vs_benchmark_usd"] is not None
+    assert review.attribution["do_nothing_return_pen"] == pytest.approx(0.0)
+    assert review.attribution["excess_vs_do_nothing_pen"] == pytest.approx(
+        review.actual_return_pen, abs=1e-5
+    )
     assert len(review.attribution["etfs"]) == 2
     assert review.rag_stats["indexed"] == 1
 

@@ -22,10 +22,10 @@ Skill reutilizable para ejecutar y auditar simulaciones históricas con `vectorb
 
 ## Reglas obligatorias para Paper Trading (`ib-gateway`)
 
-1. **Bloqueo estricto a modo `paper`:** exigir `TRADING_MODE=paper` (`IBKR_MODE=paper`) y el puerto de Paper Trading (`4002` en IB Gateway directo; nota: el contenedor `ghcr.io/gnzsnz/ib-gateway` en `compose.yaml` expone internamente el puerto `4004` para el tráfico Paper en la red Docker). Bloquear por código cualquier intento de usar `TRADING_MODE=live` / `IBKR_MODE=live` o el puerto real `4001`.
-2. **Validación determinista previa obligatoria:** toda orden generada debe aprobar primero el validador determinista (`src/engine/validator.py`) contra `config/politica.yaml` (banda de rebalanceo, liquidez mínima, `ter_max` y `costo_operacion_max_pct`), haber pasado por `simulator.py` y contar con confirmación humana explícita antes de enviarse al bróker.
-3. **Trazabilidad en `journal.db`:** registrar cada orden simulada o enviada en `journal.db` con marca de tiempo, motivo/tesis y estado (`simulada`, `aprobada`, `enviada_paper`, `rechazada`, etc.).
-4. **Aislamiento bajo el perfil `broker`:** ejecutar `ib-gateway` únicamente bajo el perfil `broker` (`docker compose --profile broker up -d ib-gateway`), escuchando solo dentro de la red interna de Docker (`expose`, nunca puertos públicos) y sin acceso a las bases SQLite.
+1. **Bloqueo estricto a modo `paper`:** exigir `TRADING_MODE=paper` (`IBKR_MODE=paper`) y el puerto de Paper Trading (`4002` en IB Gateway directo; nota: el contenedor `ghcr.io/gnzsnz/ib-gateway` en `compose.yaml` expone internamente el puerto `4004` para el tráfico Paper en la red Docker). Bloquear por código cualquier intento de usar `TRADING_MODE=live` / `IBKR_MODE=live` o los puertos reales `4001` y `7496`.
+2. **Validación determinista, simulación y confirmación previa obligatoria:** toda orden generada debe aprobar `validator.py` (`config/politica.yaml`), pasar por simulación pre-orden (`simulator.py`), recibir estado `PROPONER` en `decision_gate.evaluate()` y contar con confirmación humana ligada al hash (`decision_gate.can_execute(..., confirmed_hash)`) antes de enviarse al bróker.
+3. **Trazabilidad en `journal.db`:** registrar cada orden simulada, bloqueada o enviada en `journal.db` (`decisions` y `paper_orders`) con marca de tiempo, `proposal_hash`, motivo/tesis y estado.
+4. **Aislamiento bajo el perfil `broker` y red interna `broker_net`:** ejecutar `ib-gateway` y `executor` únicamente bajo el perfil `broker` conectados a `broker_net` (`internal: true`). `ib-gateway` nunca monta SQLite ni expone puertos al host, y `agent` nunca accede a `ib-gateway`.
 
 ## Procedimiento
 
@@ -49,6 +49,6 @@ Skill reutilizable para ejecutar y auditar simulaciones históricas con `vectorb
 
 - [ ] Las pruebas unitarias de `simulator.py` y del cliente de Paper Trading (`ibkr_client.py`) corren con mocks/fixtures mediante `docker compose run --rm test` sin requerir conexión real al bróker ni descargas de mercado en vivo.
 - [ ] Existen pruebas que confirman la inclusión de `fees`, `slippage` y la ausencia de *look-ahead bias* en `simulator.py`.
-- [ ] Existen pruebas negativas que verifican el bloqueo automático ante `TRADING_MODE=live`, `IBKR_MODE=live` o puerto `4001`, y el rechazo de órdenes que violen `config/politica.yaml`.
+- [ ] Existen pruebas negativas que verifican el bloqueo automático ante `TRADING_MODE=live`, `IBKR_MODE=live` o puertos `4001`/`7496`, ausencia/alteración de `confirmed_hash` (`can_execute`) y rechazo de órdenes que violen `config/politica.yaml`.
 - [ ] Toda orden simulada o enviada deja registro con marca de tiempo, motivo y estado en `journal.db`.
 - [ ] `ib-gateway` solo pertenece al perfil `broker` y no monta volúmenes de SQLite ni expone puertos al host.

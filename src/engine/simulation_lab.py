@@ -433,6 +433,33 @@ def evaluate_simulation(
     fx_return_on_pen = (start_fx_rate / end_fx_rate) - 1.0 if end_fx_rate > 0 else 0.0
     return_diff = actual_return - predicted_return
 
+    # Comparativa contra benchmark_retorno de la política y contra "no hacer nada" (PEN sin invertir).
+    resolved_policy_path = Path(policy_path or DEFAULT_POLICY_PATH)
+    benchmark_return_usd: float | None = None
+    excess_vs_benchmark_usd: float | None = None
+    if resolved_policy_path.is_file():
+        try:
+            policy_cfg = load_policy(resolved_policy_path)
+            bench_weights = _resolve_target_weights(policy_cfg, resolved_market)
+            bench_tickers = sorted(bench_weights.keys())
+            bench_start_px = _get_prices_on_or_before(resolved_market, bench_tickers, sim["start_date"])
+            bench_end_px = _get_prices_on_or_before(resolved_market, bench_tickers, resolved_end)
+            bench_ret = 0.0
+            for bt, bw in bench_weights.items():
+                s_px = bench_start_px[bt][0]
+                e_px = bench_end_px[bt][0]
+                if s_px > 0:
+                    bench_ret += bw * ((e_px / s_px) - 1.0)
+            benchmark_return_usd = round(bench_ret, 6)
+            excess_vs_benchmark_usd = round(actual_return - benchmark_return_usd, 6)
+        except Exception:
+            benchmark_return_usd = None
+            excess_vs_benchmark_usd = None
+
+    do_nothing_return_pen = 0.0
+    excess_vs_do_nothing_pen = round(actual_return_pen - do_nothing_return_pen, 6)
+    excess_vs_usd_cash_pen = round(actual_return_pen - fx_return_on_pen, 6)
+
     attribution = {
         "start_date": sim["start_date"],
         "end_date": resolved_end,
@@ -445,6 +472,11 @@ def evaluate_simulation(
         "actual_return_pen": round(actual_return_pen, 6),
         "predicted_return_usd": round(predicted_return, 6),
         "return_diff_usd": round(return_diff, 6),
+        "benchmark_return_usd": benchmark_return_usd,
+        "excess_vs_benchmark_usd": excess_vs_benchmark_usd,
+        "do_nothing_return_pen": do_nothing_return_pen,
+        "excess_vs_do_nothing_pen": excess_vs_do_nothing_pen,
+        "excess_vs_usd_cash_pen": excess_vs_usd_cash_pen,
         "etfs": etf_attribution,
     }
 
@@ -469,13 +501,21 @@ def evaluate_simulation(
         f"contribución `{e['contribution_to_return_usd']:.2%}`"
         for e in etf_attribution
     )
+    bench_line = (
+        f"- **Benchmark pasivo USD:** {benchmark_return_usd:.2%} "
+        f"(exceso `{excess_vs_benchmark_usd:+.2%}`)\n"
+        if benchmark_return_usd is not None and excess_vs_benchmark_usd is not None
+        else ""
+    )
     analysis_markdown = (
         f"# Lección Aprendida — Simulación #{simulation_id} ({sim['start_date']} → {resolved_end})\n\n"
         f"- **Capital inicial:** {capital_pen:.2f} PEN (`{capital_usd:.2f} USD` @ FX `{start_fx_rate:.4f}`)\n"
         f"- **Valor final:** {actual_value_usd:.2f} USD / {actual_value_pen:.2f} PEN (@ FX `{end_fx_rate:.4f}`)\n"
         f"- **Retorno esperado (periodo {horizon_days}d):** {predicted_return:.2%}\n"
         f"- **Retorno real USD:** {actual_return:.2%} (diferencia `{return_diff:+.2%}`)\n"
-        f"- **Retorno real PEN:** {actual_return_pen:.2%} (impacto FX PEN/USD `{fx_return_on_pen:+.2%}`)\n\n"
+        f"{bench_line}"
+        f"- **Retorno real PEN:** {actual_return_pen:.2%} (impacto FX PEN/USD `{fx_return_on_pen:+.2%}` | "
+        f"vs. no hacer nada PEN `{excess_vs_do_nothing_pen:+.2%}` | vs. solo caja USD `{excess_vs_usd_cash_pen:+.2%}`)\n\n"
         "## Atribución por ETF\n"
         f"{etf_lines}\n\n"
         "## Análisis Post-Mortem\n"

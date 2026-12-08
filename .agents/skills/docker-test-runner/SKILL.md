@@ -17,7 +17,7 @@ Skill reutilizable para construir y validar cualquier cambio en `fin-agent` dent
 1. **Nunca instalar dependencias en el host:** no ejecutar `pip install`, `poetry`, `conda` ni crear entornos virtuales (`venv`) en el sistema operativo anfitrión. Todo se instala y ejecuta dentro del contenedor.
 2. **Nunca modificar `.env` real ni filtrar secretos:** trabajar únicamente con `.env.example` y variables temporales de prueba en `tests/`.
 3. **PyTorch solo CPU:** mantener `--extra-index-url https://download.pytorch.org/whl/cpu` en la primera línea de `requirements.txt` y fijar `torch==...+cpu` (sin CUDA).
-4. **Sin servicios ni librerías fuera del plan:** no agregar Postgres, Redis ni dependencias no contempladas en `docs/PLAN.md`.
+4. **Sin servicios ni librerías fuera de `docs/PLAN.md`:** no agregar Redis ni dependencias no autorizadas; TimescaleDB (`timescaledb`, perfil `analytics`) y `ollama` (`local-llm`) son servicios locales opcionales y la suite `test` debe correr 100% offline sin depender de ellos.
 5. **Mínimo privilegio y sistema de archivos de solo lectura:** preservar `USER app` (UID `10001`), `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]` y `NUMBA_CACHE_DIR=/tmp/numba_cache`.
 
 ## Procedimiento

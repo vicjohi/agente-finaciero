@@ -1,0 +1,9 @@
+# Umbrales del control previo a decidir. Nivel 3 (solo cambia con confirmación humana).
+# Los límites financieros NO se duplican aquí: se leen de config/politica.yaml.
+max_antiguedad_dias:
+  precios: 5      # tolera fin de semana y feriados
+  fx: 5
+  personal: 35    # un extracto mensual
+calidad_datos:
+  max_salto_diario_pct: 0.35
+  min_observaciones_metrica: 2

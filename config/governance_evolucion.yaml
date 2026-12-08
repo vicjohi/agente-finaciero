@@ -1,0 +1,62 @@
+# Gobernanza evolutiva de fin-agent: qué puede actualizar el agente de forma autónoma,
+# qué requiere validación por evidencia + tests, y qué exige confirmación humana obligatoria.
+schema_version: 2
+updated_at: "2026-12-08"
+
+niveles:
+  nivel_1_autonomo:
+    descripcion: >-
+      Operaciones de ingesta, análisis determinista, generación de hipótesis locales y
+      actualización de memoria histórica sin modificar reglas de capital ni código fuente.
+    artefactos:
+      - market.db (precios, FX, series macro y climáticas idempotentes)
+      - timescaledb (sector_prices, exogenous_series, crowd_sentiment, event_catalysts)
+      - journal.db (agent_queries, simulation_reviews, hypothesis_reviews, llm_usage)
+      - lancedb (leccion_aprendida, hipotesis_revisada, hipotesis_local)
+    condiciones:
+      - Usar Python determinista y upsert idempotente.
+      - Nunca escribir ni replicar datos personales de personal.db en TimescaleDB o APIs externas.
+      - Respetar MONTHLY_TOKEN_BUDGET para llamadas externas a Gemini.
+
+  nivel_2_propuesta_validada:
+    descripcion: >-
+      Actualización evolutiva de conocimiento sectorial no-guardrail: nuevos rubros, drivers
+      causales, playbooks sectoriales y skills analíticos de dominio. El agente puede
+      proponer o aplicar estas mejoras cuando acumula evidencia empírica independiente y
+      supera las pruebas en Docker. (Nota: pytest valida el código, no que una hipótesis
+      sea financieramente cierta.)
+    artefactos:
+      - config/rubros.yaml
+      - playbooks sectoriales en LanceDB / docs de referencia
+      - .agents/skills/timescaledb-analytics-architect/SKILL.md
+      - .agents/skills/hybrid-knowledge-curator/SKILL.md
+    condiciones:
+      - Evidencia mínima en journal.db de al menos 2 periodos o fuentes independientes concordantes.
+      - Consenso híbrido registrado (Ollama local + revisión externa Gemini cuando haya presupuesto).
+      - Ejecución obligatoria y exitosa de `docker compose build test && docker compose run --rm test` tras el cambio.
+      - Registro auditable en changelog o commit descriptivo de qué cambió y por qué.
+
+  nivel_3_confirmacion_humana:
+    descripcion: >-
+      Cambios que afectan límites de riesgo financiero, guardrails de decisión/calidad/seguridad,
+      ejecución en bróker o reglas maestras del proyecto. Prohibido editar sin confirmación
+      explícita del usuario.
+    artefactos:
+      - config/politica.yaml (pesos núcleo/satélite, ter_max, liquidez_meses_gasto, universo ejecutable)
+      - config/politica_inversion.md
+      - config/decision.yaml
+      - config/governance_evolucion.yaml
+      - AGENTS.md
+      - .agents/skills/decision-protocol/SKILL.md
+      - .agents/skills/data-quality-gate/SKILL.md
+      - .agents/skills/backtest-paper-guard/SKILL.md
+      - .agents/skills/token-budget-guard/SKILL.md
+      - .agents/skills/sqlite-ro-auditor/SKILL.md
+      - .agents/skills/financial-policy-validator/SKILL.md
+      - .agents/skills/skill-and-config-evolution/SKILL.md
+      - .env / IBKR_MODE (paper -> live)
+      - Órdenes reales o paper enviadas a ib-gateway (requieren proposal_hash confirmado)
+    condiciones:
+      - Aprobación explícita del usuario antes de aplicar o ejecutar.
+      - Evaluación aprobada por decision_gate.py, simulación previa en simulator.py y validación en validator.py.
+      - Verificación en verde con `docker compose build test && docker compose run --rm test`.

@@ -109,6 +109,25 @@ CREATE TABLE IF NOT EXISTS simulation_reviews (
 
 CREATE INDEX IF NOT EXISTS idx_simulation_reviews_simulation_id
     ON simulation_reviews (simulation_id);
+
+CREATE TABLE IF NOT EXISTS hypothesis_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    sector TEXT NOT NULL DEFAULT '',
+    simulation_id INTEGER REFERENCES simulated_portfolios(id),
+    local_model TEXT NOT NULL,
+    external_model TEXT NOT NULL DEFAULT '',
+    external_status TEXT NOT NULL DEFAULT 'reviewed',
+    verdict TEXT NOT NULL DEFAULT 'pendiente',
+    local_hypothesis TEXT NOT NULL,
+    external_critique TEXT NOT NULL DEFAULT '',
+    consensus_markdown TEXT NOT NULL,
+    deterministic_data_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_hypothesis_reviews_created_at
+    ON hypothesis_reviews (created_at);
 """
 
 
@@ -618,6 +637,112 @@ def get_simulation_reviews(
             "actual_value_pen": float(r["actual_value_pen"]),
             "attribution": json.loads(r["attribution_json"] or "{}"),
             "analysis_markdown": r["analysis_markdown"],
+        }
+        for r in rows
+    ]
+
+
+def create_hypothesis_review(
+    db_path: str | Path | None = None,
+    *,
+    topic: str,
+    local_model: str,
+    local_hypothesis: str,
+    consensus_markdown: str,
+    sector: str = "",
+    simulation_id: int | None = None,
+    external_model: str = "",
+    external_status: str = "reviewed",
+    verdict: str = "pendiente",
+    external_critique: str = "",
+    deterministic_data: dict[str, Any] | None = None,
+    created_at: datetime | None = None,
+) -> int:
+    """Registra una hipótesis local y su revisión externa en hypothesis_reviews."""
+    resolved = init_journal_db(db_path)
+    ts = _utc_iso(created_at)
+    payload = json.dumps(deterministic_data or {}, ensure_ascii=False, sort_keys=True)
+    with _connect_journal(resolved, read_only=False) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO hypothesis_reviews (
+                created_at, topic, sector, simulation_id, local_model,
+                external_model, external_status, verdict, local_hypothesis,
+                external_critique, consensus_markdown, deterministic_data_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                topic.strip(),
+                sector.strip(),
+                int(simulation_id) if simulation_id is not None else None,
+                local_model.strip(),
+                external_model.strip(),
+                external_status.strip(),
+                verdict.strip(),
+                local_hypothesis.strip(),
+                external_critique.strip(),
+                consensus_markdown.strip(),
+                payload,
+            ),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_hypothesis_reviews(
+    db_path: str | Path | None = None,
+    *,
+    sector: str | None = None,
+    simulation_id: int | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Lista las revisiones híbridas de hipótesis registradas en hypothesis_reviews."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if sector is not None and sector.strip():
+        clauses.append("lower(sector) = ?")
+        params.append(sector.strip().lower())
+    if simulation_id is not None:
+        clauses.append("simulation_id = ?")
+        params.append(int(simulation_id))
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+
+    with _connect_journal(resolved, read_only=True) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, created_at, topic, sector, simulation_id, local_model,
+                   external_model, external_status, verdict, local_hypothesis,
+                   external_critique, consensus_markdown, deterministic_data_json
+            FROM hypothesis_reviews
+            {where_sql}
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+
+    return [
+        {
+            "id": int(r["id"]),
+            "created_at": r["created_at"],
+            "topic": r["topic"],
+            "sector": r["sector"],
+            "simulation_id": int(r["simulation_id"]) if r["simulation_id"] is not None else None,
+            "local_model": r["local_model"],
+            "external_model": r["external_model"],
+            "external_status": r["external_status"],
+            "verdict": r["verdict"],
+            "local_hypothesis": r["local_hypothesis"],
+            "external_critique": r["external_critique"],
+            "consensus_markdown": r["consensus_markdown"],
+            "deterministic_data": json.loads(r["deterministic_data_json"] or "{}"),
         }
         for r in rows
     ]

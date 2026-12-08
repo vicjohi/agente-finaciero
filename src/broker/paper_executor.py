@@ -18,6 +18,13 @@ from src.db.journal import (
     log_paper_order,
     log_validator_alerts,
 )
+from src.engine.decision_gate import (
+    BLOQUEADO,
+    DecisionResult,
+    can_execute,
+    canonical_orders_for_hash,
+    proposal_hash as compute_proposal_hash,
+)
 from src.engine.optimizer import RebalanceOrder, RebalancePlan
 from src.engine.validator import (
     PolicyAlert,
@@ -41,6 +48,9 @@ class PaperExecutionResult:
     validation: ValidationResult
     submitted_orders: list[BrokerOrderAck] = field(default_factory=list)
     recorded_order_ids: list[int] = field(default_factory=list)
+    decision_status: str = ""
+    proposal_hash: str = ""
+    simulation_summary: dict[str, Any] | None = None
 
 
 def _compute_order_quantity(
@@ -106,10 +116,18 @@ def execute_rebalance_plan(
     policy: dict[str, Any] | None = None,
     policy_path: str | Path | None = None,
     rationale: str = "Ciclo de rebalanceo Paper Trading",
+    decision_result: DecisionResult | None = None,
+    confirmed_hash: str | None = None,
+    simulation_summary: dict[str, Any] | None = None,
+    require_gate: bool = True,
 ) -> PaperExecutionResult:
     """Valida, registra en journal.db y ejecuta (si no es dry_run) órdenes en mode=paper."""
     # 1. Bloqueo inmediato si no es TRADING_MODE=paper o si se intenta puerto live.
     resolved_mode = assert_paper_trading_mode(trading_mode=trading_mode, port=port)
+
+    canonical_orders = canonical_orders_for_hash(plan.orders, prices_by_ticker)
+    plan_hash = compute_proposal_hash(canonical_orders) if canonical_orders else ""
+    gate_status = decision_result.status if decision_result is not None else ""
 
     # 2. Validación determinista obligatoria contra politica.yaml.
     validation = _revalidate_plan(plan, policy=policy, policy_path=policy_path)
@@ -163,6 +181,9 @@ def execute_rebalance_plan(
             validation=validation,
             submitted_orders=[],
             recorded_order_ids=recorded_ids,
+            decision_status=gate_status or BLOQUEADO,
+            proposal_hash=plan_hash,
+            simulation_summary=simulation_summary,
         )
 
     # 3. Sin órdenes necesarias.
@@ -190,6 +211,9 @@ def execute_rebalance_plan(
             validation=validation,
             submitted_orders=[],
             recorded_order_ids=[],
+            decision_status=gate_status,
+            proposal_hash=plan_hash,
+            simulation_summary=simulation_summary,
         )
 
     # 4. Modo dry-run por defecto: registra órdenes propuestas sin enviarlas al bróker.
@@ -205,6 +229,9 @@ def execute_rebalance_plan(
                 "mode": resolved_mode,
                 "orders_count": len(plan.orders),
                 "total_estimated_cost_base": plan.total_estimated_cost_base,
+                "decision_status": gate_status,
+                "proposal_hash": plan_hash,
+                "simulation_summary": simulation_summary or {},
             },
         )
         for order in plan.orders:
@@ -236,6 +263,68 @@ def execute_rebalance_plan(
             validation=validation,
             submitted_orders=[],
             recorded_order_ids=recorded_ids,
+            decision_status=gate_status,
+            proposal_hash=plan_hash,
+            simulation_summary=simulation_summary,
+        )
+
+    # 4b. Gate determinista obligatorio (calidad, simulación y confirmación ligada al hash).
+    if require_gate and (
+        decision_result is None or not can_execute(decision_result, canonical_orders, confirmed_hash)
+    ):
+        gate_reasons = "; ".join(decision_result.reasons) if decision_result else "falta decision_gate"
+        reason = (
+            f"Ejecución bloqueada por decision_gate ({gate_status or 'SIN_GATE'}): "
+            f"{gate_reasons}. Usa --confirm-hash exacto tras validar simulación y frescura."
+        )
+        decision_id = log_decision(
+            journal_db,
+            action="REBALANCE_PAPER",
+            ticker=",".join(o.ticker for o in plan.orders),
+            rationale=reason,
+            status="blocked_gate",
+            metrics={
+                "dry_run": False,
+                "mode": resolved_mode,
+                "orders_count": len(plan.orders),
+                "decision_status": gate_status or BLOQUEADO,
+                "proposal_hash": plan_hash,
+                "confirmed_hash": confirmed_hash or "",
+                "simulation_summary": simulation_summary or {},
+            },
+        )
+        for order in plan.orders:
+            qty = _compute_order_quantity(order, prices_by_ticker)
+            oid = log_paper_order(
+                journal_db,
+                mode=resolved_mode,
+                dry_run=False,
+                ticker=order.ticker,
+                bloque=order.bloque,
+                action=order.action,
+                quantity=qty,
+                amount_base=order.amount_base,
+                estimated_cost_base=order.estimated_cost_base,
+                status="blocked_gate",
+                reason=reason,
+                decision_id=decision_id,
+            )
+            recorded_ids.append(oid)
+
+        return PaperExecutionResult(
+            approved=False,
+            executed=False,
+            blocked=True,
+            dry_run=False,
+            trading_mode=resolved_mode,
+            reason=reason,
+            decision_id=decision_id,
+            validation=validation,
+            submitted_orders=[],
+            recorded_order_ids=recorded_ids,
+            decision_status=gate_status or BLOQUEADO,
+            proposal_hash=plan_hash,
+            simulation_summary=simulation_summary,
         )
 
     # 5. Ejecución explícita en Paper Trading (--execute).
@@ -287,6 +376,9 @@ def execute_rebalance_plan(
             "mode": resolved_mode,
             "orders_count": len(submitted_acks),
             "total_estimated_cost_base": plan.total_estimated_cost_base,
+            "decision_status": gate_status,
+            "proposal_hash": plan_hash,
+            "simulation_summary": simulation_summary or {},
         },
     )
 
@@ -319,4 +411,7 @@ def execute_rebalance_plan(
         validation=validation,
         submitted_orders=submitted_acks,
         recorded_order_ids=recorded_ids,
+        decision_status=gate_status,
+        proposal_hash=plan_hash,
+        simulation_summary=simulation_summary,
     )

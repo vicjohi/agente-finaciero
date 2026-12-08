@@ -9,8 +9,8 @@ Skill reutilizable para gestionar de forma segura las bases de datos SQLite de `
 
 ## Cuándo usarlo
 
-- Al crear o modificar `src/db/schema.sql`, `src/db/connection.py` o cualquier consulta SQL.
-- Al implementar o cambiar jobs de escritura (`src/jobs/sync.py`, `src/jobs/ingest.py`, `src/jobs/backup.py`) o tablas en `journal.db`.
+- Al crear o modificar `src/db/schema.py`, `src/db/journal.py` o cualquier consulta SQL.
+- Al implementar o cambiar jobs de escritura (`src/jobs/sync_market.py`, `src/jobs/ingest_personal.py`, `src/jobs/backup.py`) o tablas en `journal.db`.
 - Al auditar vistas `v_*`, permisos de contenedores o integridad de montajes `:ro`.
 
 ## Reglas obligatorias
@@ -18,8 +18,8 @@ Skill reutilizable para gestionar de forma segura las bases de datos SQLite de `
 1. **Separación estricta de bases de datos y volúmenes:**
    - `market.db` (`market_data:/data/market`): precios, tipo de cambio y series macro. Solo escribe `sync`; montada en `:ro` para `agent`, `simulator` y `watcher`.
    - `personal.db` (`personal_data:/data/personal`): transacciones, saldos y presupuestos. Solo escribe `ingest`; montada en `:ro` para `agent`, `simulator` y `watcher`.
-   - `journal.db` (`agent_state:/data/state`): diario de decisiones, órdenes propuestas y `llm_usage`. Escriben `agent`/`ingest`; montada en `:ro` para `simulator`.
-   - Prohibido mezclar tablas entre bases o introducir Postgres/Redis.
+   - `journal.db` (`agent_state:/data/state`): diario de decisiones, órdenes propuestas, revisiones híbridas (`hypothesis_reviews`) y `llm_usage`. Escriben `agent`/`ingest`; montada en `:ro` para `simulator`.
+   - Prohibido mezclar tablas entre bases o introducir Redis. Para analítica de series largas, mapas de calor y sentimiento de masas, sincronizar solo datos de mercado (`market.db` en `:ro`) hacia PostgreSQL + TimescaleDB (perfil `analytics` en `compose.yaml`); `personal.db` nunca se replica a TimescaleDB.
 2. **`journal_mode=DELETE` obligatorio:** configurar `PRAGMA journal_mode=DELETE;` (nunca `WAL`) en `market.db` y `personal.db` (y mantenerlo en `journal.db`) para evitar bloqueos y fallos al leer desde volúmenes Docker `:ro`.
 3. **Idempotencia estricta en ingestas y sincronizaciones:**
    - En `ingest`, calcular `tx_hash` determinista (`SHA-256`) con restricción `UNIQUE` para impedir duplicados al reprocesar extractos, y soportar `--dry-run`.

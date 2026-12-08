@@ -1,0 +1,34 @@
+---
+name: decision-protocol
+description: Seguir un protocolo fijo antes de recomendar, rebalancear, aportar, comprar, vender o enviar órdenes paper. Usar siempre que se pregunte qué hacer con el dinero o la cartera, aunque no se mencione la palabra decisión.
+---
+
+# Decision Protocol
+
+## Orden obligatorio
+1. Aplicar `data-quality-gate` (reglas 1 a 5 en `src/engine/decision_gate.py`).
+2. Calcular liquidez, desviaciones, plan (`optimizer.py`), `validator.py` y simulación pre-orden (`simulator.py`).
+3. Evaluar con `src/engine/decision_gate.py` (`evaluate`). Su estado manda; el LLM no lo cambia.
+4. Explicar según el estado:
+   - `BLOQUEADO`: listar los motivos y qué dato o job los resuelve. No proponer órdenes.
+   - `REPONER_LIQUIDEZ`: proponer reponer la reserva hasta `liquidez_meses_gasto` (sin comprar activos de riesgo). *(Bajo la Opción A, si un aporte nuevo cubre primero el déficit de liquidez y deja liquidez proyectada ≥ `liquidez_meses_gasto`, solo el excedente puede pasar a `PROPONER`.)*
+   - `NO_ACTUAR`: decirlo como resultado válido.
+   - `PROPONER`: presentar la ficha y pedir confirmación explícita ligada al `proposal_hash`.
+5. Registrar en `journal.db` la ficha y la respuesta humana, también cuando no se actúa.
+
+## Ficha de decisión
+- Fecha de corte y antigüedad de cada fuente.
+- Alternativas comparadas, incluida "no hacer nada" y `benchmark_retorno`.
+- Pesos antes y después, costos y drawdown (cifras de Python).
+- Tesis, principal argumento en contra y condición que la invalidaría.
+- Fecha de revisión: proceso a 30/90 días, resultado a 12 meses o más.
+- `proposal_hash` de las órdenes que se confirman.
+
+## Reglas
+- RAG e hipótesis son contexto: nunca cambian cifras, límites ni el estado del control.
+- Un veredicto de otro modelo (`hipotesis_revisada`) es una segunda opinión, no una verificación contra datos reales.
+- Si cambian las órdenes, la confirmación anterior no vale (`can_execute(...)` exige coincidencia exacta de `proposal_hash`).
+
+## Criterios de verificación
+- [ ] `tests/test_decision_gate.py` y `tests/test_phase5.py` pasan en Docker (`docker compose build test && docker compose run --rm test`).
+- [ ] Ninguna ruta de ejecución llama al bróker sin `can_execute(...) == True` y simulación pre-orden.
