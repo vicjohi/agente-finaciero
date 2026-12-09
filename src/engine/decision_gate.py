@@ -183,37 +183,59 @@ def validate_market_data_quality(
                     f"precio {ticker}: historia insuficiente ({len(valid_series)} < {min_obs})"
                 )
 
-        # Regla 4: verificar disponibilidad de FX para monedas distintas de moneda_base.
+        # Regla 4: verificar disponibilidad, frescura y salto diario de FX por par requerido.
         fx_params: list[Any] = []
         fx_filter = "WHERE date <= ?" if cutoff_iso is not None else ""
         if cutoff_iso is not None:
             fx_params.append(cutoff_iso)
 
-        fx_rows = conn.execute(
-            f"SELECT base_currency, quote_currency, MAX(date) AS max_date FROM fx_rates {fx_filter} GROUP BY base_currency, quote_currency",
+        fx_series_rows = conn.execute(
+            f"""
+            SELECT base_currency, quote_currency, date, rate
+            FROM fx_rates
+            {fx_filter}
+            ORDER BY base_currency ASC, quote_currency ASC, date ASC
+            """,
             fx_params,
         ).fetchall()
 
-    fx_date: date | None = None
-    available_fx_pairs: set[tuple[str, str]] = set()
-    for row in fx_rows:
+    pair_max_dates: dict[tuple[str, str], date] = {}
+    pair_rates: dict[tuple[str, str], list[tuple[date, float]]] = {}
+    for row in fx_series_rows:
         b = str(row["base_currency"] or "").strip().upper()
         q = str(row["quote_currency"] or "").strip().upper()
-        available_fx_pairs.add((b, q))
-        dt = _parse_iso_date(row["max_date"])
-        if dt is not None and (fx_date is None or dt > fx_date):
-            fx_date = dt
+        dt = _parse_iso_date(row["date"])
+        rate_val = float(row["rate"]) if row["rate"] is not None else 0.0
+        if dt is None or not math.isfinite(rate_val) or rate_val <= 0:
+            continue
+        pair = (b, q)
+        pair_rates.setdefault(pair, []).append((dt, rate_val))
+        prev_max = pair_max_dates.get(pair)
+        if prev_max is None or dt > prev_max:
+            pair_max_dates[pair] = dt
 
     ref_currencies = {str(c).strip().upper() for c in (fx_currencies or set()) if str(c).strip()}
     foreign_currencies = {c for c in seen_currencies if c != base_ccy}
+    required_pair_dates: list[date] = []
+
     for ccy in sorted(foreign_currencies):
-        has_market_fx = (ccy, base_ccy) in available_fx_pairs or (
-            base_ccy,
-            ccy,
-        ) in available_fx_pairs
-        has_ref_fx = ccy in ref_currencies
-        if not has_market_fx and not has_ref_fx:
+        candidate_pairs = [p for p in ((ccy, base_ccy), (base_ccy, ccy)) if p in pair_max_dates]
+        if candidate_pairs:
+            best_pair = max(candidate_pairs, key=lambda p: pair_max_dates[p])
+            required_pair_dates.append(pair_max_dates[best_pair])
+            series = pair_rates.get(best_pair, [])
+            for idx in range(1, len(series)):
+                prev_r = series[idx - 1][1]
+                cur_dt, cur_r = series[idx]
+                fx_jump = abs((cur_r / prev_r) - 1.0)
+                if fx_jump > max_jump:
+                    errors.append(
+                        f"tipo de cambio {best_pair[0]}/{best_pair[1]}: salto diario anómalo ({fx_jump:.1%}) en {cur_dt.isoformat()}"
+                    )
+        elif ccy not in ref_currencies:
             errors.append(f"tipo de cambio {ccy}/{base_ccy}: no disponible")
+
+    fx_date: date | None = min(required_pair_dates) if required_pair_dates else None
 
     # Si todas las monedas coinciden con moneda_base y no hay FX extranjero requerido, usar latest price date como fx_date.
     if not foreign_currencies and fx_date is None:

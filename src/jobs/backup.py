@@ -19,6 +19,7 @@ DEFAULT_BACKUPS_DIR = Path("/backups")
 DEFAULT_MARKET_DB = "/data/market/market.db"
 DEFAULT_PERSONAL_DB = "/data/personal/personal.db"
 DEFAULT_JOURNAL_DB = "/data/state/journal.db"
+DEFAULT_LANCEDB_PATH = "/data/state/lancedb"
 
 
 def generate_age_keypair() -> tuple[str, str]:
@@ -68,9 +69,10 @@ def create_encrypted_backup(
     personal_db: str | Path | None = None,
     journal_db: str | Path | None = None,
     market_db: str | Path | None = None,
+    lancedb_path: str | Path | None = None,
     timestamp: datetime | None = None,
 ) -> dict[str, Any]:
-    """Respalda las bases existentes en .tar.gz y las cifra con age hacia /backups."""
+    """Respalda las bases existentes y LanceDB en .tar.gz y las cifra con age hacia /backups."""
     load_dotenv()
     from pyrage import encrypt
 
@@ -88,6 +90,13 @@ def create_encrypted_backup(
             f"({', '.join(str(p) for p in candidates.values())})."
         )
 
+    lance_dir = Path(lancedb_path or os.getenv("LANCEDB_PATH") or DEFAULT_LANCEDB_PATH)
+    lance_files: list[Path] = (
+        sorted(p for p in lance_dir.rglob("*") if p.is_file())
+        if lance_dir.is_dir()
+        else []
+    )
+
     ts = timestamp or datetime.now(timezone.utc)
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
@@ -102,6 +111,7 @@ def create_encrypted_backup(
         "created_at": ts.isoformat(),
         "recipient_prefix": public_key_str[:16],
         "databases": sorted(existing.keys()),
+        "lancedb_files": len(lance_files),
     }
 
     with tempfile.TemporaryDirectory(prefix="fin_agent_bkp_") as tmp_dir:
@@ -111,6 +121,10 @@ def create_encrypted_backup(
                 staged_db = tmp_path / db_name
                 backup_sqlite_database(src_path, staged_db)
                 tar.add(staged_db, arcname=db_name)
+
+            for lfile in lance_files:
+                rel = lfile.relative_to(lance_dir).as_posix()
+                tar.add(lfile, arcname=f"lancedb/{rel}")
 
             manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
             manifest_info = tarfile.TarInfo(name="manifest.json")
@@ -123,6 +137,7 @@ def create_encrypted_backup(
     return {
         "output_file": str(out_file),
         "databases": sorted(existing.keys()),
+        "lancedb_files": len(lance_files),
         "encrypted_bytes": len(encrypted_bytes),
     }
 
@@ -187,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--personal-db", default=None)
     parser.add_argument("--journal-db", default=None)
     parser.add_argument("--market-db", default=None)
+    parser.add_argument("--lancedb-path", default=None)
     return parser
 
 
@@ -207,11 +223,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         personal_db=args.personal_db,
         journal_db=args.journal_db,
         market_db=args.market_db,
+        lancedb_path=args.lancedb_path,
     )
     print(
         "[backup] OK | "
         f"file={stats['output_file']} "
         f"dbs={','.join(stats['databases'])} "
+        f"lancedb_files={stats['lancedb_files']} "
         f"bytes={stats['encrypted_bytes']}"
     )
     return 0

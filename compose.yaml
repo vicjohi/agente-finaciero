@@ -55,9 +55,18 @@ services:
     command: [python, -m, src.jobs.ingest_personal]
     volumes:
       - personal_data:/data/personal
+      - market_data:/data/market:ro
       - agent_state:/data/state
       - hf_cache:/hf:ro
       - ./inbox:/inbox:ro
+      - ./config:/app/config:ro
+
+  convert:
+    <<: *base
+    profiles: [convert]
+    command: [python, -m, src.jobs.convert_bank_csv]
+    volumes:
+      - ./inbox:/inbox
       - ./config:/app/config:ro
 
   watcher:
@@ -82,6 +91,7 @@ services:
       - "4004"
     networks:
       - broker_net
+      - egress
 
   executor:
     <<: *base
@@ -170,3 +180,4 @@ volumes:
 networks:
   broker_net:
     internal: true
+  egress: {}

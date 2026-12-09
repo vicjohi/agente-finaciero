@@ -7,7 +7,7 @@
 backups/
 inbox/*
 !inbox/.gitkeep
-data/
+/data/
 lancedb/
 *.db
 *.db-journal

@@ -12,6 +12,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from src.agent import llm
+from src.broker.paper_executor import prices_in_base
 from src.db.journal import log_agent_query, log_validator_alerts
 from src.db.rag import TextEmbedder, search_documents
 from src.db.schema import (
@@ -38,6 +39,7 @@ from src.engine.optimizer import (
 from src.engine.simulator import simulate_from_market_db
 from src.engine.validator import (
     ValidationResult,
+    compute_effective_liquidity_base,
     load_policy,
     validate_from_personal_db,
 )
@@ -226,11 +228,16 @@ def answer_question(
         }
         if invested_positions or contribution_base > 0:
             liq_info = snapshot.get("liquidity") or {}
+            eff_liq_base = compute_effective_liquidity_base(
+                float(liq_info.get("liquidez_efectivo_base", 0.0)),
+                float(liq_info.get("liquidez_etf_base", 0.0)),
+                policy,
+            )
             rebalance_plan = compute_rebalance_plan(
                 positions_base=invested_positions,
                 target_weights=resolved_targets,
                 contribution_base=contribution_base,
-                liquidity_base=float(liq_info.get("liquidez_total_base", 0.0)),
+                liquidity_base=eff_liq_base,
                 monthly_expense_base=float(liq_info.get("gasto_mensual_promedio_base", 0.0)),
                 policy=policy,
             )
@@ -290,9 +297,17 @@ def answer_question(
         )
 
         liq_info = snapshot.get("liquidity") or {}
-        liq_months = float(liq_info.get("meses_liquidez", 0.0))
         monthly_exp = float(liq_info.get("gasto_mensual_promedio_base", 0.0))
-        liq_total = float(liq_info.get("liquidez_total_base", 0.0))
+        liq_total = compute_effective_liquidity_base(
+            float(liq_info.get("liquidez_efectivo_base", 0.0)),
+            float(liq_info.get("liquidez_etf_base", 0.0)),
+            policy,
+        )
+        liq_months = (
+            (liq_total / monthly_exp)
+            if monthly_exp > 0
+            else float(liq_info.get("meses_liquidez", 0.0))
+        )
         projected_liq_months: float | None = None
         if rebalance_plan is not None and monthly_exp > 0:
             projected_liq_months = (liq_total + rebalance_plan.liquidity_reserved_base) / monthly_exp
@@ -307,7 +322,33 @@ def answer_question(
                 max((o.cost_pct for o in rebalance_plan.orders), default=0.0)
             )
             if rebalance_plan.orders:
-                canonical_orders = canonical_orders_for_hash(rebalance_plan.orders)
+                prices_base_map: dict[str, float] | None = None
+                if resolved_market.is_file():
+                    from src.jobs.run_paper import (
+                        _load_latest_fx_pen_usd,
+                        _load_latest_market_prices,
+                    )
+
+                    m_px, t_ccys = _load_latest_market_prices(
+                        resolved_market, list(req_tickers), as_of=effective_as_of
+                    )
+                    if m_px:
+                        if base_ccy == "PEN":
+                            fx_val, _ = _load_latest_fx_pen_usd(
+                                resolved_market, as_of=effective_as_of
+                            )
+                            if fx_val is not None and fx_val > 0:
+                                prices_base_map = prices_in_base(
+                                    m_px,
+                                    fx_val,
+                                    base_currency=base_ccy,
+                                    ticker_currencies=t_ccys,
+                                )
+                        else:
+                            prices_base_map = m_px
+                canonical_orders = canonical_orders_for_hash(
+                    rebalance_plan.orders, prices_base_map
+                )
                 plan_hash = compute_proposal_hash(canonical_orders)
         else:
             max_drift = 0.0

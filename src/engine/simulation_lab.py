@@ -36,8 +36,10 @@ from src.engine.sector_heatmap import (
 )
 from src.engine.simulator import (
     WalkForwardResult,
+    _load_fx_pen_usd_series,
     _resolve_benchmark_weights,
     run_walk_forward_backtest,
+    to_base_prices,
 )
 from src.engine.validator import load_policy
 
@@ -263,6 +265,7 @@ def create_pen_simulation(
     policy_path: str | Path | None = None,
     target_weights: dict[str, float] | None = None,
     fee_pct: float = 0.001,
+    fx_spread_pct: float = 0.0,
     thesis_text: str = "",
 ) -> SimulatedPortfolio:
     """Crea una simulación de cartera desde PEN hacia USD usando market.db en :ro."""
@@ -270,13 +273,17 @@ def create_pen_simulation(
 
     if capital_pen <= 0:
         raise ValueError("capital_pen debe ser mayor que cero.")
+    if fx_spread_pct < 0 or fx_spread_pct >= 0.5:
+        raise ValueError("fx_spread_pct debe estar en [0.0, 0.5).")
 
     resolved_policy_path = Path(policy_path or DEFAULT_POLICY_PATH)
     policy = load_policy(resolved_policy_path)
     max_fee = float(policy.get("costo_operacion_max_pct", 0.005))
-    if fee_pct < 0 or fee_pct > max_fee:
+    include_fx = bool(policy.get("costo_operacion_incluye_fx", False))
+    effective_entry_cost = float(fee_pct) + (float(fx_spread_pct) if include_fx else 0.0)
+    if fee_pct < 0 or effective_entry_cost > max_fee + 1e-12:
         raise ValueError(
-            f"fee_pct ({fee_pct:.4%}) fuera del límite permitido en política ({max_fee:.4%})."
+            f"costo de entrada ({effective_entry_cost:.4%}) fuera del límite permitido en política ({max_fee:.4%})."
         )
 
     resolved_market = resolve_market_db_path(market_db)
@@ -293,7 +300,8 @@ def create_pen_simulation(
 
     entry_prices = _get_prices_on_or_before(resolved_market, tickers, resolved_start)
     fx_rate, fx_date = _get_fx_pen_usd(resolved_market, resolved_start)
-    capital_usd = round(float(capital_pen) * fx_rate, 4)
+    effective_fx_rate = fx_rate * (1.0 - float(fx_spread_pct))
+    capital_usd = round(float(capital_pen) * effective_fx_rate, 4)
 
     etf_meta = {
         str(etf["ticker"]).upper(): etf for etf in policy.get("universo_etfs", [])
@@ -308,26 +316,28 @@ def create_pen_simulation(
         net_usd = gross_usd - fee_usd
         shares = net_usd / entry_px if entry_px > 0 else 0.0
         meta = etf_meta.get(ticker, {})
-        allocations.append(
-            {
-                "ticker": ticker,
-                "bloque": str(meta.get("bloque", "nucleo")),
-                "weight": round(w, 6),
-                "entry_price": round(entry_px, 6),
-                "price_date": px_date,
-                "amount_usd_gross": round(gross_usd, 4),
-                "fee_usd": round(fee_usd, 4),
-                "amount_usd_net": round(net_usd, 4),
-                "shares": round(shares, 8),
-            }
-        )
+        alloc_item: dict[str, Any] = {
+            "ticker": ticker,
+            "bloque": str(meta.get("bloque", "nucleo")),
+            "weight": round(w, 6),
+            "entry_price": round(entry_px, 6),
+            "price_date": px_date,
+            "amount_usd_gross": round(gross_usd, 4),
+            "fee_usd": round(fee_usd, 4),
+            "amount_usd_net": round(net_usd, 4),
+            "shares": round(shares, 8),
+        }
+        if fx_spread_pct > 0:
+            alloc_item["fx_spread_pct"] = round(float(fx_spread_pct), 6)
+        allocations.append(alloc_item)
 
     exp_ret, exp_vol = _estimate_expected_stats(
         resolved_market, weights, resolved_start, policy
     )
+    spread_note = f", spread FX {fx_spread_pct:.2%}" if fx_spread_pct > 0 else ""
     resolved_thesis = thesis_text.strip() or (
         f"Simulación inicial en PEN ({capital_pen:.2f} PEN @ {fx_rate:.4f} PEN/USD, "
-        f"FX {fx_date}) asignada según política vigente con comisión {fee_pct:.2%}."
+        f"FX {fx_date}) asignada según política vigente con comisión {fee_pct:.2%}{spread_note}."
     )
 
     sim_id = create_simulated_portfolio(
@@ -375,12 +385,19 @@ def evaluate_simulation(
     lancedb_path: str | Path | None = None,
     policy_path: str | Path | None = None,
     policy_md_path: str | Path | None = None,
+    fx_spread_pct: float = 0.0,
+    pen_cash_yield_anual: float = 0.0,
     light: bool = False,
     embedder: TextEmbedder | None = None,
     llm_client: Any = None,
 ) -> SimulationReviewResult:
     """Evalúa una simulación contra precios reales en market.db (:ro) e indexa lección en RAG."""
     load_dotenv()
+
+    if fx_spread_pct < 0 or fx_spread_pct >= 0.5:
+        raise ValueError("fx_spread_pct debe estar en [0.0, 0.5).")
+    if pen_cash_yield_anual < 0:
+        raise ValueError("pen_cash_yield_anual no puede ser negativo.")
 
     sim = get_simulated_portfolio(journal_db, simulation_id)
     if sim is None:
@@ -444,7 +461,7 @@ def evaluate_simulation(
             }
         )
 
-    actual_value_pen = actual_value_usd / end_fx_rate
+    actual_value_pen = (actual_value_usd / end_fx_rate) * (1.0 - float(fx_spread_pct))
     actual_return = (actual_value_usd - capital_usd) / capital_usd if capital_usd > 0 else 0.0
     actual_return_pen = (actual_value_pen - capital_pen) / capital_pen if capital_pen > 0 else 0.0
     fx_return_on_pen = (start_fx_rate / end_fx_rate) - 1.0 if end_fx_rate > 0 else 0.0
@@ -454,6 +471,8 @@ def evaluate_simulation(
     resolved_policy_path = Path(policy_path or DEFAULT_POLICY_PATH)
     benchmark_return_usd: float | None = None
     excess_vs_benchmark_usd: float | None = None
+    benchmark_return_pen: float | None = None
+    excess_vs_benchmark_pen: float | None = None
     if resolved_policy_path.is_file():
         try:
             policy_cfg = load_policy(resolved_policy_path)
@@ -469,11 +488,24 @@ def evaluate_simulation(
                     bench_ret += bw * ((e_px / s_px) - 1.0)
             benchmark_return_usd = round(bench_ret, 6)
             excess_vs_benchmark_usd = round(actual_return - benchmark_return_usd, 6)
+            benchmark_return_pen = round(
+                ((1.0 + benchmark_return_usd) * (1.0 + fx_return_on_pen)) - 1.0,
+                6,
+            )
+            excess_vs_benchmark_pen = round(actual_return_pen - benchmark_return_pen, 6)
         except Exception:
             benchmark_return_usd = None
             excess_vs_benchmark_usd = None
+            benchmark_return_pen = None
+            excess_vs_benchmark_pen = None
 
-    do_nothing_return_pen = 0.0
+    if horizon_days > 0 and pen_cash_yield_anual > 0:
+        do_nothing_return_pen = round(
+            ((1.0 + float(pen_cash_yield_anual)) ** (horizon_days / 365.25)) - 1.0,
+            6,
+        )
+    else:
+        do_nothing_return_pen = 0.0
     excess_vs_do_nothing_pen = round(actual_return_pen - do_nothing_return_pen, 6)
     excess_vs_usd_cash_pen = round(actual_return_pen - fx_return_on_pen, 6)
 
@@ -484,6 +516,8 @@ def evaluate_simulation(
         "start_fx_pen_usd": round(start_fx_rate, 6),
         "end_fx_pen_usd": round(end_fx_rate, 6),
         "end_fx_date": end_fx_date,
+        "fx_spread_pct": round(float(fx_spread_pct), 6),
+        "pen_cash_yield_anual": round(float(pen_cash_yield_anual), 6),
         "fx_return_on_pen": round(fx_return_on_pen, 6),
         "actual_return_usd": round(actual_return, 6),
         "actual_return_pen": round(actual_return_pen, 6),
@@ -491,6 +525,8 @@ def evaluate_simulation(
         "return_diff_usd": round(return_diff, 6),
         "benchmark_return_usd": benchmark_return_usd,
         "excess_vs_benchmark_usd": excess_vs_benchmark_usd,
+        "benchmark_return_pen": benchmark_return_pen,
+        "excess_vs_benchmark_pen": excess_vs_benchmark_pen,
         "do_nothing_return_pen": do_nothing_return_pen,
         "excess_vs_do_nothing_pen": excess_vs_do_nothing_pen,
         "excess_vs_usd_cash_pen": excess_vs_usd_cash_pen,
@@ -953,14 +989,22 @@ def run_strategy_tournament_from_db(
     momentum_lookback: int = 60,
     vol_threshold: float = 0.22,
     vix_threshold: float = 25.0,
+    denominate: str = "USD",
 ) -> TournamentReport:
     """Lee precios y VIXCLS de market.db (:ro) y ejecuta el torneo walk-forward."""
+    norm_denom = str(denominate or "USD").strip().upper()
+    if norm_denom not in {"USD", "PEN"}:
+        raise ValueError(f"denominate inválido: {denominate!r}. Use 'USD' o 'PEN'.")
+
     resolved_market = resolve_market_db_path(market_db)
     if not resolved_market.is_file():
         raise FileNotFoundError(f"No existe market.db en '{resolved_market}'.")
 
     policy = load_policy(policy_path or DEFAULT_POLICY_PATH)
     prices = load_price_matrix(resolved_market, end_date=as_of)
+    if norm_denom == "PEN":
+        fx_series = _load_fx_pen_usd_series(resolved_market, end_date=as_of)
+        prices = to_base_prices(prices, fx_series)
 
     vix_series: pd.Series | None = None
     with connect_sqlite(resolved_market, read_only=True) as conn:

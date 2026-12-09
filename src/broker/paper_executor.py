@@ -53,6 +53,42 @@ class PaperExecutionResult:
     simulation_summary: dict[str, Any] | None = None
 
 
+def prices_in_base(
+    prices_by_ticker: dict[str, float] | None,
+    fx_pen_usd: float | None,
+    *,
+    base_currency: str = "PEN",
+    ticker_currencies: dict[str, str] | None = None,
+) -> dict[str, float]:
+    """Convierte precios de activos (ej. USD) a moneda_base (ej. PEN = px_usd / fx_pen_usd)."""
+    if not prices_by_ticker:
+        return {}
+    base = str(base_currency or "PEN").strip().upper()
+    ccy_map = {str(k).upper(): str(v).strip().upper() for k, v in (ticker_currencies or {}).items()}
+    converted: dict[str, float] = {}
+    for raw_ticker, raw_px in prices_by_ticker.items():
+        ticker = str(raw_ticker).strip().upper()
+        px = float(raw_px)
+        ccy = ccy_map.get(ticker, "USD")
+        if ccy == base:
+            converted[ticker] = px
+        elif base == "PEN" and ccy == "USD":
+            if fx_pen_usd is None or float(fx_pen_usd) <= 0:
+                raise ValueError(
+                    f"Se requiere fx_pen_usd > 0 para convertir {ticker} ({ccy}) a {base}."
+                )
+            converted[ticker] = round(px / float(fx_pen_usd), 6)
+        elif base == "USD" and ccy == "PEN":
+            if fx_pen_usd is None or float(fx_pen_usd) <= 0:
+                raise ValueError(
+                    f"Se requiere fx_pen_usd > 0 para convertir {ticker} ({ccy}) a {base}."
+                )
+            converted[ticker] = round(px * float(fx_pen_usd), 6)
+        else:
+            converted[ticker] = px
+    return converted
+
+
 def _compute_order_quantity(
     order: RebalanceOrder,
     prices_by_ticker: dict[str, float] | None,
@@ -120,6 +156,8 @@ def execute_rebalance_plan(
     confirmed_hash: str | None = None,
     simulation_summary: dict[str, Any] | None = None,
     require_gate: bool = True,
+    fx_snapshot_date: str | None = None,
+    fx_pen_usd: float | None = None,
 ) -> PaperExecutionResult:
     """Valida, registra en journal.db y ejecuta (si no es dry_run) órdenes en mode=paper."""
     # 1. Bloqueo inmediato si no es TRADING_MODE=paper o si se intenta puerto live.
@@ -128,9 +166,24 @@ def execute_rebalance_plan(
     canonical_orders = canonical_orders_for_hash(plan.orders, prices_by_ticker)
     plan_hash = compute_proposal_hash(canonical_orders) if canonical_orders else ""
     gate_status = decision_result.status if decision_result is not None else ""
+    cfg = policy if policy is not None else load_policy(policy_path)
+    base_ccy = str(cfg.get("moneda_base", "USD")).strip().upper()
+
+    def _order_usd(order: RebalanceOrder) -> float | None:
+        if fx_pen_usd is not None and float(fx_pen_usd) > 0 and base_ccy == "PEN":
+            return round(float(order.amount_base) * float(fx_pen_usd), 4)
+        if base_ccy == "USD":
+            return round(float(order.amount_base), 4)
+        return None
+
+    fx_meta: dict[str, Any] = {}
+    if fx_snapshot_date is not None:
+        fx_meta["fx_snapshot_date"] = str(fx_snapshot_date)[:10]
+    if fx_pen_usd is not None:
+        fx_meta["fx_pen_usd"] = float(fx_pen_usd)
 
     # 2. Validación determinista obligatoria contra politica.yaml.
-    validation = _revalidate_plan(plan, policy=policy, policy_path=policy_path)
+    validation = _revalidate_plan(plan, policy=cfg, policy_path=policy_path)
     recorded_ids: list[int] = []
 
     if not validation.approved:
@@ -148,6 +201,7 @@ def execute_rebalance_plan(
                 "mode": resolved_mode,
                 "orders_count": len(plan.orders),
                 "total_estimated_cost_base": plan.total_estimated_cost_base,
+                **fx_meta,
             },
         )
         log_validator_alerts(journal_db, validation.alerts, decision_id=decision_id)
@@ -164,6 +218,8 @@ def execute_rebalance_plan(
                 quantity=qty,
                 amount_base=order.amount_base,
                 estimated_cost_base=order.estimated_cost_base,
+                amount_usd=_order_usd(order),
+                fx_pen_usd=fx_pen_usd,
                 status="blocked_policy",
                 reason=reason,
                 decision_id=decision_id,
@@ -232,6 +288,7 @@ def execute_rebalance_plan(
                 "decision_status": gate_status,
                 "proposal_hash": plan_hash,
                 "simulation_summary": simulation_summary or {},
+                **fx_meta,
             },
         )
         for order in plan.orders:
@@ -246,6 +303,8 @@ def execute_rebalance_plan(
                 quantity=qty,
                 amount_base=order.amount_base,
                 estimated_cost_base=order.estimated_cost_base,
+                amount_usd=_order_usd(order),
+                fx_pen_usd=fx_pen_usd,
                 status="dry_run",
                 reason="Simulación local sin envío al bróker (--dry-run).",
                 decision_id=decision_id,
@@ -291,6 +350,7 @@ def execute_rebalance_plan(
                 "proposal_hash": plan_hash,
                 "confirmed_hash": confirmed_hash or "",
                 "simulation_summary": simulation_summary or {},
+                **fx_meta,
             },
         )
         for order in plan.orders:
@@ -305,6 +365,8 @@ def execute_rebalance_plan(
                 quantity=qty,
                 amount_base=order.amount_base,
                 estimated_cost_base=order.estimated_cost_base,
+                amount_usd=_order_usd(order),
+                fx_pen_usd=fx_pen_usd,
                 status="blocked_gate",
                 reason=reason,
                 decision_id=decision_id,
@@ -379,6 +441,7 @@ def execute_rebalance_plan(
             "decision_status": gate_status,
             "proposal_hash": plan_hash,
             "simulation_summary": simulation_summary or {},
+            **fx_meta,
         },
     )
 
@@ -393,6 +456,8 @@ def execute_rebalance_plan(
             quantity=req.quantity,
             amount_base=order.amount_base,
             estimated_cost_base=order.estimated_cost_base,
+            amount_usd=_order_usd(order),
+            fx_pen_usd=fx_pen_usd,
             broker_order_id=ack.broker_order_id,
             status=ack.status,
             reason=ack.message or rationale,

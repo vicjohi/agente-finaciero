@@ -125,12 +125,15 @@ categorias:
     - odontologia
     - seguro salud
 
-  transferencia:
+  transferencia_interna:
     - transferencia interna
-    - transferencia interbancaria
     - entre cuentas
     - cuentas propias
     - traslado
+    - pago tarjeta
+
+  transferencia:
+    - transferencia interbancaria
     - pago plin
     - envio plin
     - recibo plin

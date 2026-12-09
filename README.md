@@ -46,8 +46,9 @@ Lee el `SKILL.md` correspondiente antes de modificar su área:
 
 | Ruta | Responsabilidad |
 | --- | --- |
-| `config/politica.yaml` | Fuente máquina de límites (`moneda_base`, `benchmark_retorno`, `bloques`, `banda_rebalanceo`, `liquidez_meses_gasto`, `ter_max`, `costo_operacion_max_pct`, `universo_etfs`) |
-| `config/politica_inversion.md` | Política en texto incluida siempre en el *system prompt* (no depende de RAG) |
+| `config/politica.yaml` | Fuente máquina de límites en `PEN` (`moneda_base`, `benchmark_retorno`, `bloques`, `banda_rebalanceo`, `liquidez_meses_gasto`, `liquidez.haircut_etf_usd_pct`, `costo_operacion_max_pct`, `costo_operacion_incluye_fx`, `aporte_minimo_pen`, `fx`, `universo_etfs`) |
+| `config/politica_inversion.md` | Política en texto (`PEN` base, reglas D1–D5) incluida siempre en el *system prompt* (no depende de RAG) |
+| `config/mercados.yaml` | Catálogo multi-proveedor (`yfinance`, `stooq`, `BCRP`) de ETFs y pares FX con moneda/escala esperada |
 | `config/decision.yaml` | Umbrales de antigüedad y calidad de datos para el control previo (Nivel 3) |
 | `config/categorias_bancos.yaml` | Reglas deterministas por palabras clave para extractos bancarios de Perú |
 | `config/rubros.yaml`, `config/governance_evolucion.yaml` | Catálogo extensible de rubros y matriz de gobernanza evolutiva en 3 niveles |
@@ -78,8 +79,9 @@ Todos los servicios heredan `&base` (`read_only: true`, `tmpfs: [/tmp]`, `cap_dr
 | --- | --- | --- | --- |
 | `test` | `test` | `python -m pytest -q -o cache_dir=/tmp/.pytest_cache` | Ningún volumen persistente |
 | `fetch-models` | `setup` | `python -m src.jobs.fetch_models` (`HF_HUB_OFFLINE: '0'`) | `hf_cache:/hf` |
-| `sync` | `sync` | `python -m src.jobs.sync_market` | `market_data:/data/market`, `./config:/app/config:ro` |
-| `ingest` | `ingest` | `python -m src.jobs.ingest_personal` | `personal_data:/data/personal`, `agent_state:/data/state`, `hf_cache:/hf:ro`, `./inbox:/inbox:ro`, `./config:/app/config:ro` |
+| `sync` | `sync` | `python -m src.jobs.sync_market` | `market_data:/data/market`, `./config:/app/config:ro` (soporta también `src.jobs.sync_market_multi`) |
+| `convert` | `convert` | `python -m src.jobs.convert_bank_csv` | `./inbox:/inbox`, `./config:/app/config:ro` (sin DBs) |
+| `ingest` | `ingest` | `python -m src.jobs.ingest_personal` | `personal_data:/data/personal`, `market_data:ro`, `agent_state:/data/state`, `hf_cache:/hf:ro`, `./inbox:/inbox:ro`, `./config:/app/config:ro` |
 | `agent` | `agent` | `python -m src.agent.main` | `market_data:ro`, `personal_data:ro`, `agent_state`, `hf_cache:ro`, `./config:ro` (sin acceso a `broker_net`) |
 | `executor` | `broker` | `python -m src.jobs.run_paper` | `market_data:ro`, `personal_data:ro`, `agent_state`, `./config:ro`, red interna `broker_net` |
 | `ib-gateway` | `broker` | `ghcr.io/gnzsnz/ib-gateway:stable` (`TRADING_MODE=paper`) | Red interna `broker_net` (`expose: 4004`), sin SQLite |
@@ -120,11 +122,12 @@ docker compose --profile agent run --rm agent python -m src.jobs.ping
 ### Ingesta, mercado, RAG, agente, simulación, paper y respaldos
 
 ```bash
-# Precios históricos y FX hacia market.db
-docker compose --profile sync run --rm sync
+# Precios históricos y FX hacia market.db (y verificación diaria de frescura)
+docker compose --profile sync run --rm sync python -m src.jobs.sync_market_multi --period 1mo
+docker compose --profile agent run --rm --no-deps agent python -m src.jobs.data_health
 
 # Conversor de extractos bancarios de Perú (bcp|yape|interbank|bbva|generic)
-docker compose --profile ingest run --rm ingest python -m src.jobs.convert_bank_csv \
+docker compose --profile convert run --rm convert \
   --input /inbox/raw/extracto.csv --bank interbank --account-id ibk_pen --currency PEN --output /tmp/ibk_norm.csv
 
 # Ingesta de movimientos CSV desde /inbox (--dry-run o real)

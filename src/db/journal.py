@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS paper_orders (
     quantity REAL NOT NULL DEFAULT 0.0,
     amount_base REAL NOT NULL DEFAULT 0.0,
     estimated_cost_base REAL NOT NULL DEFAULT 0.0,
+    amount_usd REAL,
+    fx_pen_usd REAL,
     broker_order_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT ''
@@ -254,6 +256,14 @@ def init_journal_db(db_path: str | Path | None = None) -> Path:
     resolved = init_usage_db(_resolve_journal_path(db_path))
     with _connect_journal(resolved, read_only=False) as conn:
         conn.executescript(_JOURNAL_TABLES_SQL)
+        existing_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(paper_orders);").fetchall()
+        }
+        if "amount_usd" not in existing_cols:
+            conn.execute("ALTER TABLE paper_orders ADD COLUMN amount_usd REAL;")
+        if "fx_pen_usd" not in existing_cols:
+            conn.execute("ALTER TABLE paper_orders ADD COLUMN fx_pen_usd REAL;")
         conn.execute("PRAGMA journal_mode=DELETE;")
     return resolved
 
@@ -444,6 +454,8 @@ def log_paper_order(
     quantity: float,
     amount_base: float,
     estimated_cost_base: float = 0.0,
+    amount_usd: float | None = None,
+    fx_pen_usd: float | None = None,
     bloque: str = "",
     broker_order_id: str = "",
     status: str = "dry_run",
@@ -460,9 +472,9 @@ def log_paper_order(
             INSERT INTO paper_orders (
                 timestamp, decision_id, mode, dry_run, ticker, bloque,
                 action, quantity, amount_base, estimated_cost_base,
-                broker_order_id, status, reason
+                amount_usd, fx_pen_usd, broker_order_id, status, reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -475,6 +487,8 @@ def log_paper_order(
                 float(quantity),
                 float(amount_base),
                 float(estimated_cost_base),
+                float(amount_usd) if amount_usd is not None else None,
+                float(fx_pen_usd) if fx_pen_usd is not None else None,
                 broker_order_id.strip(),
                 status.strip(),
                 reason.strip(),
@@ -497,7 +511,7 @@ def get_recent_paper_orders(
             """
             SELECT id, timestamp, decision_id, mode, dry_run, ticker, bloque,
                    action, quantity, amount_base, estimated_cost_base,
-                   broker_order_id, status, reason
+                   amount_usd, fx_pen_usd, broker_order_id, status, reason
             FROM paper_orders
             ORDER BY id DESC
             LIMIT ?

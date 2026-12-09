@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--capital-pen", type=float, default=1000.0)
     p_create.add_argument("--start-date", default=None, help="Fecha YYYY-MM-DD (opcional).")
     p_create.add_argument("--fee-pct", type=float, default=0.001)
+    p_create.add_argument("--fx-spread", type=float, default=0.0)
     p_create.add_argument("--thesis", default="", help="Tesis inicial de la simulación.")
     p_create.add_argument("--market-db", default=None)
     p_create.add_argument("--journal-db", default=None)
@@ -52,6 +53,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument("--id", type=int, required=True, help="ID de la simulación.")
     p_eval.add_argument("--end-date", default=None, help="Fecha de corte YYYY-MM-DD.")
+    p_eval.add_argument("--fx-spread", type=float, default=0.0)
+    p_eval.add_argument("--pen-cash-yield", type=float, default=0.0)
     p_eval.add_argument("--light", action="store_true", help="Usa LLM_MODEL_LIGHT.")
     p_eval.add_argument("--market-db", default=None)
     p_eval.add_argument("--journal-db", default=None)
@@ -84,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tour.add_argument("--momentum-lookback", type=int, default=60)
     p_tour.add_argument("--vol-threshold", type=float, default=0.22)
     p_tour.add_argument("--vix-threshold", type=float, default=25.0)
+    p_tour.add_argument("--denominate", choices=["USD", "PEN"], default="USD")
     p_tour.add_argument(
         "--format",
         choices=["table", "json", "markdown"],
@@ -179,6 +183,7 @@ def main(
             journal_db=args.journal_db,
             policy_path=args.policy,
             fee_pct=args.fee_pct,
+            fx_spread_pct=args.fx_spread,
             thesis_text=args.thesis,
         )
         print(
@@ -205,6 +210,8 @@ def main(
             lancedb_path=args.lancedb_path,
             policy_path=args.policy,
             policy_md_path=args.policy_md,
+            fx_spread_pct=args.fx_spread,
+            pen_cash_yield_anual=args.pen_cash_yield,
             light=args.light,
             embedder=embedder,
             llm_client=llm_client,
@@ -238,6 +245,7 @@ def main(
             momentum_lookback=args.momentum_lookback,
             vol_threshold=args.vol_threshold,
             vix_threshold=args.vix_threshold,
+            denominate=args.denominate,
         )
         json_text = render_tournament_json(report)
         md_text = render_tournament_markdown(report)

@@ -130,6 +130,8 @@ def compute_rebalance_plan(
     liquidity_base: float | None = None,
     monthly_expense_base: float | None = None,
     fee_pct: float = 0.001,
+    fx_spread_pct: float = 0.0,
+    slippage_pct: float = 0.0,
     allow_sells: bool = True,
     policy: dict[str, Any] | None = None,
     policy_path: str | Path | None = None,
@@ -145,6 +147,19 @@ def compute_rebalance_plan(
         raise ValueError("contribution_base no puede ser negativo")
     if fee_pct < 0:
         raise ValueError("fee_pct no puede ser negativo")
+    if fx_spread_pct < 0:
+        raise ValueError("fx_spread_pct no puede ser negativo")
+    if slippage_pct < 0:
+        raise ValueError("slippage_pct no puede ser negativo")
+
+    include_fx = bool(cfg.get("costo_operacion_incluye_fx", False))
+    fx_cfg = cfg.get("fx") or {}
+    buy_fx_spread = (
+        float(fx_spread_pct)
+        if fx_spread_pct > 0
+        else (float(fx_cfg.get("spread_compra_pct", 0.0)) if include_fx else 0.0)
+    )
+    sell_fx_spread = float(fx_cfg.get("spread_venta_pct", 0.0)) if include_fx else 0.0
 
     pos = {str(k).upper(): max(0.0, float(v)) for k, v in positions_base.items()}
     norm_targets = _normalize_weights(target_weights)
@@ -222,7 +237,6 @@ def compute_rebalance_plan(
         t: (post_positions[t] / total_post if total_post > 0 else 0.0) for t in all_tickers
     }
 
-    within_cost_limit = fee_pct <= max_cost_pct + _EPSILON
     orders: list[RebalanceOrder] = []
     proposed_trades: list[dict[str, Any]] = []
     total_cost = 0.0
@@ -233,8 +247,12 @@ def compute_rebalance_plan(
             continue
         action = "BUY" if diff > 0 else "SELL"
         amount = round(abs(diff), 4)
-        est_cost = round(amount * fee_pct, 4)
+        order_cost_pct = float(fee_pct) + float(slippage_pct) + (
+            buy_fx_spread if action == "BUY" else sell_fx_spread
+        )
+        est_cost = round(amount * order_cost_pct, 4)
         total_cost += est_cost
+        within_cost_limit = order_cost_pct <= max_cost_pct + _EPSILON
         bloque = str(etf_lookup.get(t, {}).get("bloque", "nucleo"))
         orders.append(
             RebalanceOrder(
@@ -243,7 +261,7 @@ def compute_rebalance_plan(
                 action=action,
                 amount_base=amount,
                 estimated_cost_base=est_cost,
-                cost_pct=round(fee_pct, 6),
+                cost_pct=round(order_cost_pct, 6),
                 current_weight=round(current_weights[t], 6),
                 target_weight=round(norm_targets[t], 6),
                 post_weight=round(post_weights[t], 6),
@@ -255,7 +273,7 @@ def compute_rebalance_plan(
                 "ticker": t,
                 "amount_base": amount,
                 "estimated_cost_base": est_cost,
-                "cost_pct": fee_pct,
+                "cost_pct": round(order_cost_pct, 6),
             }
         )
 

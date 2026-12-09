@@ -11,6 +11,7 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
+from src.db.schema import connect_sqlite
 from src.engine.optimizer import (
     apply_volatility_regime_filter,
     compute_black_litterman_weights,
@@ -712,6 +713,85 @@ def run_walk_forward_backtest(
     )
 
 
+def to_base_prices(
+    prices_usd: pd.DataFrame,
+    fx_pen_usd: pd.Series,
+) -> pd.DataFrame:
+    """Convierte matriz de precios USD a PEN (price_usd / fx_pen_usd) usando ffill sin backfill."""
+    if prices_usd.empty:
+        raise ValueError("prices_usd no puede estar vacío.")
+    if fx_pen_usd is None or fx_pen_usd.empty:
+        raise ValueError("fx_pen_usd no puede estar vacío.")
+
+    px = prices_usd.copy()
+    px.index = pd.to_datetime(px.index)
+    px = px.sort_index()
+
+    fx = fx_pen_usd.copy()
+    fx.index = pd.to_datetime(fx.index)
+    fx = fx.sort_index().astype(float)
+    fx = fx[np.isfinite(fx) & (fx > 0)]
+    if fx.empty:
+        raise ValueError("fx_pen_usd no contiene observaciones positivas válidas.")
+
+    # Solo ffill hacia adelante; nunca bfill para evitar look-ahead bias cambiario.
+    aligned_fx = fx.reindex(px.index).ffill()
+    valid_mask = aligned_fx.notna() & (aligned_fx > 0)
+    converted = px.loc[valid_mask].div(aligned_fx.loc[valid_mask], axis=0)
+    if len(converted) < 2:
+        raise ValueError("Serie FX PEN/USD insuficiente tras alinear fechas sin backfill.")
+    return converted
+
+
+def _load_fx_pen_usd_series(
+    market_db_path: str | Path,
+    *,
+    end_date: str | None = None,
+) -> pd.Series:
+    """Carga la serie histórica PEN -> USD desde market.db en modo :ro."""
+    date_filter = "AND date <= ?" if end_date else ""
+    params_direct: tuple[Any, ...] = (str(end_date)[:10],) if end_date else ()
+
+    with connect_sqlite(market_db_path, read_only=True) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT date, rate
+            FROM fx_rates
+            WHERE base_currency = 'PEN' AND quote_currency = 'USD' {date_filter}
+            ORDER BY date ASC
+            """,
+            params_direct,
+        ).fetchall()
+        inverted = False
+        if not rows:
+            rows = conn.execute(
+                f"""
+                SELECT date, rate
+                FROM fx_rates
+                WHERE base_currency = 'USD' AND quote_currency = 'PEN' {date_filter}
+                ORDER BY date ASC
+                """,
+                params_direct,
+            ).fetchall()
+            inverted = True
+
+    if not rows:
+        raise ValueError("No hay tipo de cambio PEN/USD en market.db (fx_rates).")
+
+    dates: list[str] = []
+    rates: list[float] = []
+    for r in rows:
+        val = float(r["rate"])
+        if val <= 0:
+            continue
+        dates.append(str(r["date"])[:10])
+        rates.append((1.0 / val) if inverted else val)
+
+    if not rates:
+        raise ValueError("La serie PEN/USD en market.db no tiene valores positivos.")
+    return pd.Series(rates, index=pd.to_datetime(dates), dtype=float)
+
+
 def simulate_from_market_db(
     market_db_path: str | Path,
     target_weights: dict[str, float],
@@ -721,14 +801,22 @@ def simulate_from_market_db(
     slippage: float = 0.0005,
     policy_path: str | Path | None = None,
     rebalance_freq: str | None = None,
+    denominate: str = "USD",
 ) -> SimulationResult:
     """Lee precios locales desde market.db en :ro y ejecuta la simulación con vectorbt."""
+    norm_denom = str(denominate or "USD").strip().upper()
+    if norm_denom not in {"USD", "PEN"}:
+        raise ValueError(f"denominate inválido: {denominate!r}. Use 'USD' o 'PEN'.")
+
     policy = load_policy(policy_path)
     tickers = sorted(
         {str(t).upper() for t, w in target_weights.items() if float(w) > 0}
         | set((_resolve_benchmark_weights(policy, [etf["ticker"] for etf in policy.get("universo_etfs", [])]) or {}).keys())
     )
     prices = load_price_matrix(market_db_path, tickers=tickers)
+    if norm_denom == "PEN":
+        fx_series = _load_fx_pen_usd_series(market_db_path)
+        prices = to_base_prices(prices, fx_series)
     return simulate_portfolio(
         prices,
         target_weights,
@@ -758,6 +846,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fees", type=float, default=0.001)
     parser.add_argument("--slippage", type=float, default=0.0005)
     parser.add_argument("--rebalance-freq", default="M")
+    parser.add_argument("--denominate", choices=["USD", "PEN"], default="USD")
     return parser
 
 
@@ -772,6 +861,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         slippage=args.slippage,
         policy_path=args.policy,
         rebalance_freq=args.rebalance_freq,
+        denominate=args.denominate,
     )
     print(
         "[simulator] "

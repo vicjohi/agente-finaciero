@@ -363,6 +363,12 @@ def evaluate_forward_cohort(
     fx_return_on_pen = ((start_fx / end_fx) - 1.0) if end_fx > 0 else 0.0
     capital_pen = float(cohort["capital_pen"])
     usd_gross = capital_pen * start_fx
+    cost_cfg = cohort.get("cost_config") or {}
+    fx_spread_pct = float(cost_cfg.get("fx_spread_pct", 0.0035))
+    fee_pct = float(cost_cfg.get("fee_pct", 0.001))
+    min_fee_usd = float(cost_cfg.get("min_fee_usd", 1.0))
+    slippage_pct = float(cost_cfg.get("slippage_pct", 0.0005))
+    sell_rate = fee_pct + slippage_pct
 
     raw_rows: list[dict[str, Any]] = []
     bench_ret_pen: float | None = None
@@ -380,6 +386,8 @@ def evaluate_forward_cohort(
             ret_usd = ((end_fx / start_fx) - 1.0) if start_fx > 0 else 0.0
             fx_contrib_pen = -ret_usd
             mdd = 0.0
+            liq_pen = capital_pen
+            liq_ret_pen = 0.0
         else:
             shares: dict[str, float] = p.get("shares") or {}
             entry_prices: dict[str, float] = p.get("entry_prices") or {}
@@ -388,6 +396,7 @@ def evaluate_forward_cohort(
             if win_px.empty or len(tickers) != len(shares):
                 cur_usd = float(p["initial_invested_usd"])
                 curve_vals = np.array([cur_usd], dtype=float)
+                last_px_map = {t: float(entry_prices.get(t, 0.0)) for t in shares}
             else:
                 filled = win_px.copy()
                 for t in tickers:
@@ -397,6 +406,7 @@ def evaluate_forward_cohort(
                 curve_series = sum(filled[t] * float(shares[t]) for t in tickers)
                 curve_vals = curve_series.to_numpy(dtype=float)
                 cur_usd = float(curve_vals[-1])
+                last_px_map = {t: float(filled[t].iloc[-1]) for t in tickers}
 
             cur_pen = (cur_usd / end_fx) if end_fx > 0 else 0.0
             ret_usd = ((cur_usd / usd_gross) - 1.0) if usd_gross > 0 else 0.0
@@ -405,6 +415,16 @@ def evaluate_forward_cohort(
             peaks = np.maximum.accumulate(curve_vals)
             dd = np.where(peaks > 0.0, (curve_vals / peaks) - 1.0, 0.0)
             mdd = float(dd.min()) if dd.size else 0.0
+
+            net_usd_after_sell = 0.0
+            for t, sh in shares.items():
+                pos_usd = last_px_map.get(t, 0.0) * float(sh)
+                if pos_usd > 0:
+                    sell_fee = min(pos_usd, max(pos_usd * sell_rate, min_fee_usd))
+                    net_usd_after_sell += max(0.0, pos_usd - sell_fee)
+            net_usd_after_fx = net_usd_after_sell * max(0.0, 1.0 - fx_spread_pct)
+            liq_pen = (net_usd_after_fx / end_fx) if end_fx > 0 else 0.0
+            liq_ret_pen = ((liq_pen / capital_pen) - 1.0) if capital_pen > 0 else 0.0
 
         if pid == "BASE_BENCH_80_20":
             bench_ret_pen = ret_pen
@@ -421,6 +441,8 @@ def evaluate_forward_cohort(
                 "entry_cost_pct": float(p["entry_cost_pct"]),
                 "current_value_usd": round(cur_usd, 4),
                 "current_value_pen": round(cur_pen, 4),
+                "liquidation_value_pen": round(liq_pen, 4),
+                "liquidation_return_pen": round(liq_ret_pen, 6),
                 "return_usd": round(ret_usd, 6),
                 "return_pen": round(ret_pen, 6),
                 "fx_contrib_pen": round(fx_contrib_pen, 6),
@@ -611,14 +633,15 @@ def render_forward_markdown(report: dict[str, Any]) -> str:
         [
             "",
             "## Ranking Actual",
-            "| Rk | Cartera | Familia | IPS | Valor PEN | Ret PEN | Ret USD | MDD | Costo |",
-            "| ---: | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Rk | Cartera | Familia | IPS | Valor PEN | Liq PEN | Ret PEN | Ret USD | MDD | Costo |",
+            "| ---: | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for r in report["portfolios"]:
         lines.append(
             f"| {r['live_rank']} | `{r['portfolio_id']}` | {r['family']} | "
             f"{'OK' if r['policy_compliant'] else 'LAB'} | S/ {r['current_value_pen']:.2f} | "
+            f"S/ {r['liquidation_value_pen']:.2f} | "
             f"{r['return_pen']:+.2%} | {r['return_usd']:+.2%} | {r['max_drawdown']:.2%} | {r['entry_cost_pct']:.2%} |"
         )
     return "\n".join(lines)

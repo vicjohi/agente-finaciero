@@ -350,7 +350,8 @@ SELECT
 FROM block_sums b
 CROSS JOIN totals t;
 
-CREATE VIEW IF NOT EXISTS v_liquidez_meses AS
+DROP VIEW IF EXISTS v_liquidez_meses;
+CREATE VIEW v_liquidez_meses AS
 WITH cash_liq AS (
     SELECT
         COALESCE(
@@ -375,10 +376,23 @@ etf_liq AS (
     FROM v_posiciones
     WHERE bloque = 'liquidez'
 ),
+gasto_recent6 AS (
+    SELECT
+        total_gasto_base,
+        ROW_NUMBER() OVER (ORDER BY total_gasto_base ASC) AS rn,
+        COUNT(*) OVER () AS cnt
+    FROM (
+        SELECT total_gasto_base
+        FROM v_gasto_mensual
+        ORDER BY year_month DESC
+        LIMIT 6
+    )
+),
 gasto_hist AS (
     SELECT
         AVG(total_gasto_base) AS avg_gasto_base
-    FROM v_gasto_mensual
+    FROM gasto_recent6
+    WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
 ),
 budget_fallback AS (
     SELECT

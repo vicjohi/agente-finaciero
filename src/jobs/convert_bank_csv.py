@@ -438,6 +438,8 @@ def convert_bank_file(
     currency: str = "PEN",
     is_liquid: int = 1,
     categories_path: str | Path | None = None,
+    opening_balance: float | None = None,
+    opening_date: str | None = None,
 ) -> dict[str, Any]:
     """Convierte un extracto bancario crudo (.csv/.xlsx) al formato exacto de ingest_personal.py."""
     in_path = Path(input_path)
@@ -514,6 +516,8 @@ def convert_bank_file(
             iso_date = parse_date_to_iso(raw_date)
             desc = _build_description(row, desc_col, headers, bank_key)
             category = categorize_description(desc, rules, default_category=default_cat)
+            if category == "transferencia_interna":
+                tx_type = "transfer_in" if tx_type == "income" else "transfer_out"
 
             normalized_rows.append(
                 {
@@ -532,6 +536,35 @@ def convert_bank_file(
                     "currency": resolved_currency,
                     "description": desc,
                 }
+            )
+
+    if opening_balance is not None:
+        bal_val = abs(float(opening_balance))
+        if bal_val > 0:
+            if opening_date:
+                resolved_open_dt = parse_date_to_iso(opening_date)
+            elif normalized_rows:
+                resolved_open_dt = min(str(r["date"]) for r in normalized_rows)
+            else:
+                raise ValueError("Se requiere --opening-date cuando el extracto no tiene filas.")
+            normalized_rows.insert(
+                0,
+                {
+                    "date": resolved_open_dt,
+                    "account_id": resolved_account_id,
+                    "account_name": resolved_account_name,
+                    "account_type": account_type.strip().lower(),
+                    "is_liquid": resolved_liquid,
+                    "tx_type": "deposit",
+                    "category": "saldo_inicial",
+                    "ticker": "",
+                    "quantity": 0,
+                    "price": 0,
+                    "amount": round(bal_val, 2),
+                    "fee": 0,
+                    "currency": resolved_currency,
+                    "description": "Saldo inicial declarado",
+                },
             )
 
     resolved_out.parent.mkdir(parents=True, exist_ok=True)
@@ -575,6 +608,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_CATEGORIES_PATH),
         help="Ruta a config/categorias_bancos.yaml.",
     )
+    parser.add_argument("--opening-balance", type=float, default=None, help="Saldo inicial opcional.")
+    parser.add_argument("--opening-date", default=None, help="Fecha YYYY-MM-DD para saldo inicial.")
     return parser
 
 
@@ -591,6 +626,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         currency=args.currency,
         is_liquid=args.is_liquid,
         categories_path=args.categories,
+        opening_balance=args.opening_balance,
+        opening_date=args.opening_date,
     )
     print(
         "[convert-bank] "

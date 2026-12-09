@@ -170,7 +170,12 @@ def load_untruncated_price_and_fx(
     )
     fx_df["date"] = pd.to_datetime(fx_df["date"])
     fx_raw = fx_df.drop_duplicates("date").set_index("date")["rate"].sort_index()
-    fx_series = fx_raw.reindex(matrix.index).ffill().bfill()
+    fx_series = fx_raw.reindex(matrix.index).ffill()
+    valid_fx_mask = fx_series.notna()
+    matrix = matrix.loc[valid_fx_mask]
+    fx_series = fx_series.loc[valid_fx_mask]
+    if matrix.empty:
+        raise ValueError("No hay fechas de precios cubiertas por fx_rates (PEN/USD) sin bfill.")
 
     vix_series: pd.Series | None = None
     if vix_rows:
@@ -668,23 +673,27 @@ def _simulate_window_with_costs(
     ret_pen = (final_pen / capital_pen) - 1.0 if capital_pen > 0 else 0.0
     fx_contrib_pen = ret_pen - ret_usd
 
-    peaks = np.maximum.accumulate(curve_usd)
-    dd = np.where(peaks > 0.0, (curve_usd / peaks) - 1.0, 0.0)
-    mdd = float(dd.min()) if dd.size else 0.0
+    curve_pen = np.where(fx_window > 0.0, curve_usd / fx_window, 0.0)
+    peaks_pen = np.maximum.accumulate(curve_pen)
+    dd_pen = np.where(peaks_pen > 0.0, (curve_pen / peaks_pen) - 1.0, 0.0)
+    mdd_pen = float(dd_pen.min()) if dd_pen.size else 0.0
 
-    daily_rets = np.diff(curve_usd) / np.where(curve_usd[:-1] > 0.0, curve_usd[:-1], 1.0)
+    daily_rets_pen = np.diff(curve_pen) / np.where(curve_pen[:-1] > 0.0, curve_pen[:-1], 1.0)
     years = max(1.0 / 365.25, actual_cal_days / 365.25)
     cagr_usd = ((max(1e-9, final_usd) / max(1e-9, usd_gross)) ** (1.0 / years)) - 1.0
-    sortino, calmar = _compute_sortino_and_calmar(daily_rets, cagr=cagr_usd, max_drawdown=mdd)
+    cagr_pen = ((max(1e-9, final_pen) / max(1e-9, capital_pen)) ** (1.0 / years)) - 1.0
+    sortino_pen, calmar_pen = _compute_sortino_and_calmar(
+        daily_rets_pen, cagr=cagr_pen, max_drawdown=mdd_pen
+    )
 
     return {
         "return_pen": ret_pen,
         "return_usd": ret_usd,
         "fx_contrib_pen": fx_contrib_pen,
         "cagr_usd": cagr_usd,
-        "max_drawdown": mdd,
-        "sortino": sortino,
-        "calmar": calmar,
+        "max_drawdown": mdd_pen,
+        "sortino": sortino_pen,
+        "calmar": calmar_pen,
         "total_cost_pct": (total_cost_usd / usd_gross) if usd_gross > 0 else 0.0,
     }
 
@@ -934,7 +943,12 @@ def run_batch_sweep(
 
     clean_prices = prices.sort_index().copy()
     clean_prices.columns = [str(c).strip().upper() for c in clean_prices.columns]
-    clean_fx = fx_pen_usd.reindex(clean_prices.index).ffill().bfill()
+    clean_fx = fx_pen_usd.reindex(clean_prices.index).ffill()
+    valid_fx_mask = clean_fx.notna()
+    clean_prices = clean_prices.loc[valid_fx_mask]
+    clean_fx = clean_fx.loc[valid_fx_mask]
+    if clean_prices.empty:
+        raise ValueError("No hay fechas con tipo de cambio FX PEN/USD disponible.")
     dates = clean_prices.index
     ticker_to_col = {col: idx for idx, col in enumerate(clean_prices.columns)}
     px_arr = clean_prices.to_numpy(dtype=float)

@@ -281,7 +281,7 @@ TZ=America/Lima
 
 ```yaml
 # config/politica.yaml
-moneda_base: USD
+moneda_base: PEN
 benchmark_retorno: {VWRA: 0.8, BONOS_GLOBAL: 0.2}
 bloques:
   nucleo:    {min: 0.70, max: 0.90}
@@ -290,6 +290,8 @@ banda_rebalanceo: 0.05
 liquidez_meses_gasto: 6
 ter_max: 0.0025
 costo_operacion_max_pct: 0.005
+costo_operacion_incluye_fx: true
+aporte_minimo_pen: 2500
 ```
 
 ### Fase 1: Contenedores e infraestructura (Semanas 1–2)

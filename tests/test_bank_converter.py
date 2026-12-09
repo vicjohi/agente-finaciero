@@ -251,8 +251,8 @@ def test_interbank_con_4_filas_resumen_e_ingesta_personal_db(tmp_path: Path) -> 
     assert rows[1]["category"] == "transferencia"
     assert float(rows[1]["amount"]) == pytest.approx(150.00)
 
-    assert rows[2]["tx_type"] == "expense"
-    assert rows[2]["category"] == "transferencia"
+    assert rows[2]["tx_type"] == "transfer_out"
+    assert rows[2]["category"] == "transferencia_interna"
     assert float(rows[2]["amount"]) == pytest.approx(1200.00)
 
     assert rows[3]["tx_type"] == "expense"
@@ -301,8 +301,8 @@ def test_interbank_monto_unico_usd_con_signo_y_comas_miles(tmp_path: Path) -> No
     assert rows[0]["category"] == "salario"
     assert float(rows[0]["amount"]) == pytest.approx(1250.50)
 
-    assert rows[1]["tx_type"] == "expense"
-    assert rows[1]["category"] == "transferencia"
+    assert rows[1]["tx_type"] == "transfer_out"
+    assert rows[1]["category"] == "transferencia_interna"
     assert float(rows[1]["amount"]) == pytest.approx(1100.00)
 
     assert rows[2]["tx_type"] == "expense"

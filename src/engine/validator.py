@@ -247,6 +247,19 @@ def validate_portfolio(
     return ValidationResult(approved=approved, alerts=alerts, summary=summary)
 
 
+def compute_effective_liquidity_base(
+    liquidez_efectivo_base: float,
+    liquidez_etf_base: float,
+    policy: dict[str, Any] | None = None,
+) -> float:
+    """Aplica haircut cambiario configurado a ETFs de liquidez en USD (ej. IB01 al 90%)."""
+    cfg = policy or {}
+    liq_cfg = cfg.get("liquidez") or {}
+    haircut = float(liq_cfg.get("haircut_etf_usd_pct", 0.0))
+    haircut = min(1.0, max(0.0, haircut))
+    return float(liquidez_efectivo_base) + float(liquidez_etf_base) * (1.0 - haircut)
+
+
 def validate_from_personal_db(
     personal_db_path: str | Path,
     *,
@@ -267,7 +280,10 @@ def validate_from_personal_db(
             "SELECT bloque, peso_portafolio_invertido FROM v_pesos_bloque"
         ).fetchall()
         liq_row = conn.execute(
-            "SELECT meses_liquidez FROM v_liquidez_meses"
+            """
+            SELECT liquidez_efectivo_base, liquidez_etf_base, gasto_mensual_promedio_base, meses_liquidez
+            FROM v_liquidez_meses
+            """
         ).fetchone()
 
     asset_weights: dict[str, float] = {}
@@ -290,7 +306,19 @@ def validate_from_personal_db(
         for r in blk_rows
         if str(r["bloque"]) in {"nucleo", "satelites"}
     }
-    liquidity_months = float(liq_row["meses_liquidez"]) if liq_row is not None else 0.0
+    if liq_row is not None:
+        gasto_mensual = float(liq_row["gasto_mensual_promedio_base"] or 0.0)
+        if gasto_mensual > 0:
+            eff_liq = compute_effective_liquidity_base(
+                float(liq_row["liquidez_efectivo_base"] or 0.0),
+                float(liq_row["liquidez_etf_base"] or 0.0),
+                policy,
+            )
+            liquidity_months = eff_liq / gasto_mensual
+        else:
+            liquidity_months = float(liq_row["meses_liquidez"] or 0.0)
+    else:
+        liquidity_months = 0.0
 
     return validate_portfolio(
         policy=policy,

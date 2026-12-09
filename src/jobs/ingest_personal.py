@@ -12,7 +12,12 @@ from typing import Any, Sequence
 import yaml
 from dotenv import load_dotenv
 
-from src.db.schema import connect_sqlite, init_personal_db, resolve_personal_db_path
+from src.db.schema import (
+    connect_sqlite,
+    init_personal_db,
+    resolve_market_db_path,
+    resolve_personal_db_path,
+)
 
 DEFAULT_INBOX_DIR = Path("/inbox")
 DEFAULT_POLICY_PATH = Path("config/politica.yaml")
@@ -135,9 +140,9 @@ def rebuild_positions_and_cash(
         cash_key = (account_id, currency)
         prev_balance, _ = cash_map.get(cash_key, (0.0, date_str))
 
-        if tx_type in {"deposit", "income", "dividend"}:
+        if tx_type in {"deposit", "income", "dividend", "transfer_in"}:
             delta_cash = abs(amount) - abs(fee)
-        elif tx_type in {"expense", "withdrawal"}:
+        elif tx_type in {"expense", "withdrawal", "transfer_out"}:
             delta_cash = -abs(amount) - abs(fee)
         elif tx_type == "buy":
             trade_val = abs(amount) if abs(amount) > 0 else abs(qty * price)
@@ -146,7 +151,7 @@ def rebuild_positions_and_cash(
             trade_val = abs(amount) if abs(amount) > 0 else abs(qty * price)
             delta_cash = trade_val - abs(fee)
         else:
-            delta_cash = amount - abs(fee)
+            raise ValueError(f"tx_type desconocido en transactions: '{tx_type}'")
 
         cash_map[cash_key] = (prev_balance + delta_cash, date_str)
 
@@ -231,6 +236,7 @@ def ingest_csv_files(
     policy_path: str | Path | None = None,
     dry_run: bool = False,
     rebuild_state: bool = True,
+    market_db: str | Path | None = None,
 ) -> dict[str, int]:
     """Ingiere CSVs de movimientos en personal.db con deduplicación por tx_hash."""
     load_dotenv()
@@ -253,11 +259,19 @@ def ingest_csv_files(
                 existing_hashes = {str(r["tx_hash"]) for r in rows}
         seen_in_batch: set[str] = set()
         for path in valid_files:
+            file_counts: dict[str, int] = {}
             for row in _read_csv_rows(path):
                 account_id = str(row.get("account_id", "")).strip()
                 if not account_id:
                     raise ValueError(f"Fila sin account_id en {path}")
-                tx_hash = compute_tx_hash(row)
+                base_hash = compute_tx_hash(row)
+                occ = file_counts.get(base_hash, 0) + 1
+                file_counts[base_hash] = occ
+                tx_hash = (
+                    base_hash
+                    if occ == 1
+                    else hashlib.sha256(f"{base_hash}#{occ}".encode("utf-8")).hexdigest()
+                )
                 if tx_hash in existing_hashes or tx_hash in seen_in_batch:
                     stats["duplicates"] += 1
                 else:
@@ -268,6 +282,7 @@ def ingest_csv_files(
     init_personal_db(resolved_db, moneda_base=moneda_base)
     with connect_sqlite(resolved_db, read_only=False) as conn:
         for path in valid_files:
+            file_counts: dict[str, int] = {}
             for row in _read_csv_rows(path):
                 account_id = str(row.get("account_id", "")).strip()
                 if not account_id:
@@ -291,7 +306,14 @@ def ingest_csv_files(
                     (account_id, account_name, account_type, currency, is_liquid),
                 )
 
-                tx_hash = compute_tx_hash(row)
+                base_hash = compute_tx_hash(row)
+                occ = file_counts.get(base_hash, 0) + 1
+                file_counts[base_hash] = occ
+                tx_hash = (
+                    base_hash
+                    if occ == 1
+                    else hashlib.sha256(f"{base_hash}#{occ}".encode("utf-8")).hexdigest()
+                )
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO transactions (
@@ -324,6 +346,14 @@ def ingest_csv_files(
         if rebuild_state:
             rebuild_positions_and_cash(conn, policy=policy)
 
+    if not dry_run and rebuild_state and market_db is not None:
+        resolved_market = Path(market_db)
+        if resolved_market.is_file():
+            from src.jobs.refresh_fx import mark_positions_to_market, refresh_fx_reference
+
+            refresh_fx_reference(resolved_db, resolved_market, policy=policy)
+            mark_positions_to_market(resolved_db, resolved_market)
+
     return stats
 
 
@@ -348,6 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directorio inbox con extractos CSV.",
     )
     parser.add_argument("--db", default=None, help="Ruta a personal.db.")
+    parser.add_argument("--market-db", default=None, help="Ruta opcional a market.db (:ro) para refresh_fx y mark-to-market.")
     parser.add_argument(
         "--policy",
         default=str(DEFAULT_POLICY_PATH),
@@ -365,12 +396,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     csv_files = collect_csv_files(args.inbox)
+    resolved_market = resolve_market_db_path(args.market_db)
+    market_arg = resolved_market if resolved_market.is_file() else None
     stats = ingest_csv_files(
         csv_files,
         db_path=args.db,
         policy_path=args.policy,
         dry_run=args.dry_run,
+        market_db=market_arg,
     )
+    if not args.dry_run and csv_files == [] and market_arg is not None:
+        from src.jobs.refresh_fx import mark_positions_to_market, refresh_fx_reference
+
+        refresh_fx_reference(args.db, market_arg, policy_path=args.policy)
+        mark_positions_to_market(args.db, market_arg)
     print(
         "[ingest-personal] "
         f"files={stats['files']} inserted={stats['inserted']} "

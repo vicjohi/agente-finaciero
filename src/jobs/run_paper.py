@@ -15,7 +15,11 @@ from src.broker.ibkr_client import (
     LiveTradingBlockedError,
     assert_paper_trading_mode,
 )
-from src.broker.paper_executor import PaperExecutionResult, execute_rebalance_plan
+from src.broker.paper_executor import (
+    PaperExecutionResult,
+    execute_rebalance_plan,
+    prices_in_base,
+)
 from src.db.schema import (
     connect_sqlite,
     resolve_market_db_path,
@@ -30,7 +34,7 @@ from src.engine.decision_gate import (
 )
 from src.engine.optimizer import compute_rebalance_plan
 from src.engine.simulator import simulate_from_market_db
-from src.engine.validator import load_policy
+from src.engine.validator import compute_effective_liquidity_base, load_policy
 
 DEFAULT_POLICY_PATH = Path("config/politica.yaml")
 
@@ -53,24 +57,64 @@ def _parse_targets(raw: str | None) -> dict[str, float] | None:
 def _load_latest_market_prices(
     market_db_path: Path,
     tickers: list[str],
-) -> dict[str, float]:
+    *,
+    as_of: date | None = None,
+) -> tuple[dict[str, float], dict[str, str]]:
     if not market_db_path.is_file() or not tickers:
-        return {}
+        return {}, {}
     placeholders = ",".join("?" for _ in tickers)
+    params: list[Any] = list(tickers)
+    date_filter = ""
+    if as_of is not None:
+        date_filter = "AND date <= ?"
+        params.append(as_of.isoformat())
     sql = f"""
-    SELECT p.ticker, COALESCE(p.adj_close, p.close) AS px
+    SELECT p.ticker, COALESCE(p.adj_close, p.close) AS px, p.currency
     FROM prices_daily p
     JOIN (
         SELECT ticker, MAX(date) AS max_date
         FROM prices_daily
-        WHERE ticker IN ({placeholders})
+        WHERE ticker IN ({placeholders}) {date_filter}
         GROUP BY ticker
     ) latest
       ON latest.ticker = p.ticker AND latest.max_date = p.date
     """
     with connect_sqlite(market_db_path, read_only=True) as conn:
-        rows = conn.execute(sql, tickers).fetchall()
-    return {str(r["ticker"]).upper(): float(r["px"]) for r in rows}
+        rows = conn.execute(sql, params).fetchall()
+    prices = {str(r["ticker"]).upper(): float(r["px"]) for r in rows if r["px"] is not None}
+    currencies = {
+        str(r["ticker"]).upper(): str(r["currency"] or "USD").strip().upper()
+        for r in rows
+    }
+    return prices, currencies
+
+
+def _load_latest_fx_pen_usd(
+    market_db_path: Path,
+    *,
+    as_of: date | None = None,
+) -> tuple[float | None, str | None]:
+    if not market_db_path.is_file():
+        return None, None
+    params: list[Any] = []
+    date_filter = ""
+    if as_of is not None:
+        date_filter = "AND date <= ?"
+        params.append(as_of.isoformat())
+    with connect_sqlite(market_db_path, read_only=True) as conn:
+        row = conn.execute(
+            f"""
+            SELECT rate, date
+            FROM fx_rates
+            WHERE upper(base_currency) = 'PEN' AND upper(quote_currency) = 'USD' {date_filter}
+            ORDER BY date DESC
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+    if row is None or float(row["rate"]) <= 0:
+        return None, None
+    return float(row["rate"]), str(row["date"])[:10]
 
 
 def run_paper_cycle(
@@ -114,7 +158,11 @@ def run_paper_cycle(
             """
         ).fetchall()
         liq_row = conn.execute(
-            "SELECT liquidez_total_base, gasto_mensual_promedio_base, meses_liquidez FROM v_liquidez_meses"
+            """
+            SELECT liquidez_efectivo_base, liquidez_etf_base, liquidez_total_base,
+                   gasto_mensual_promedio_base, meses_liquidez
+            FROM v_liquidez_meses
+            """
         ).fetchone()
         max_pos_date = conn.execute("SELECT MAX(as_of_date) FROM positions").fetchone()[0]
         max_cash_date = conn.execute("SELECT MAX(as_of_date) FROM cash_balances").fetchone()[0]
@@ -143,17 +191,42 @@ def run_paper_cycle(
 
     resolved_targets = target_weights or default_targets or {"VWRA": 0.80, "AGGU": 0.20}
     all_tickers = sorted(set(positions_base.keys()) | set(resolved_targets.keys()))
+    effective_as_of = as_of or date.today()
+    base_ccy = str(policy.get("moneda_base", "USD")).upper()
 
-    market_prices = _load_latest_market_prices(resolved_market, all_tickers)
-    prices_by_ticker = {**fallback_prices, **market_prices}
+    market_prices, ticker_currencies = _load_latest_market_prices(
+        resolved_market, all_tickers, as_of=effective_as_of
+    )
+    raw_prices = {**fallback_prices, **market_prices}
+    fx_pen_usd, fx_snapshot_date = _load_latest_fx_pen_usd(
+        resolved_market, as_of=effective_as_of
+    )
+    if base_ccy == "PEN" and fx_pen_usd is not None and fx_pen_usd > 0:
+        prices_by_ticker = prices_in_base(
+            raw_prices,
+            fx_pen_usd,
+            base_currency=base_ccy,
+            ticker_currencies=ticker_currencies,
+        )
+    else:
+        prices_by_ticker = raw_prices
 
-    liq_base = float(liq_row["liquidez_total_base"]) if liq_row is not None else None
-    monthly_expense = (
-        float(liq_row["gasto_mensual_promedio_base"]) if liq_row is not None else None
-    )
-    current_liq_months = (
-        float(liq_row["meses_liquidez"]) if liq_row is not None else None
-    )
+    if liq_row is not None:
+        liq_base = compute_effective_liquidity_base(
+            float(liq_row["liquidez_efectivo_base"] or 0.0),
+            float(liq_row["liquidez_etf_base"] or 0.0),
+            policy,
+        )
+        monthly_expense = float(liq_row["gasto_mensual_promedio_base"])
+        current_liq_months = (
+            (liq_base / monthly_expense)
+            if monthly_expense > 0
+            else float(liq_row["meses_liquidez"])
+        )
+    else:
+        liq_base = None
+        monthly_expense = None
+        current_liq_months = None
 
     plan = compute_rebalance_plan(
         positions_base=positions_base,
@@ -166,7 +239,6 @@ def run_paper_cycle(
         policy=policy,
     )
 
-    effective_as_of = as_of or date.today()
     try:
         thresholds = load_decision_thresholds(
             decision_config_path or DEFAULT_DECISION_CONFIG_PATH
@@ -177,7 +249,6 @@ def run_paper_cycle(
             "calidad_datos": {"max_salto_diario_pct": 0.35, "min_observaciones_metrica": 2},
         }
 
-    base_ccy = str(policy.get("moneda_base", "USD")).upper()
     ref_ccys = {str(r["currency"]).upper() for r in fx_ref_rows}
     quality_info = validate_market_data_quality(
         resolved_market,
@@ -277,6 +348,8 @@ def run_paper_cycle(
         confirmed_hash=confirmed_hash,
         simulation_summary=sim_summary,
         require_gate=True,
+        fx_snapshot_date=fx_snapshot_date,
+        fx_pen_usd=fx_pen_usd,
     )
 
 

@@ -1,0 +1,310 @@
+# Configuración multi-proveedor de datos de mercado gratuitos (precios ETFs y FX).
+# Separa símbolos por proveedor y define escala/moneda esperada para evitar errores GBp/USD.
+schema_version: 1
+divergence_threshold_pct: 0.02
+
+etfs:
+  # --- Bloque Política (12 ETFs UCITS LSE en USD) ---
+  VWRA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: VWRA.L
+      - provider: stooq
+        symbol: vwra.uk
+  IWDA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: IWDA.L
+      - provider: stooq
+        symbol: iwda.uk
+  CSPX:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: CSPX.L
+      - provider: stooq
+        symbol: cspx.uk
+  EIMI:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: EIMI.L
+      - provider: stooq
+        symbol: eimi.uk
+  EXUS:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: EXUS.L
+      - provider: stooq
+        symbol: exus.uk
+  AGGU:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: AGGU.L
+      - provider: stooq
+        symbol: aggu.uk
+  IBTA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: IBTA.L
+      - provider: stooq
+        symbol: ibta.uk
+  IB01:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: IB01.L
+      - provider: stooq
+        symbol: ib01.uk
+  DTLA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: DTLA.L
+      - provider: stooq
+        symbol: dtla.uk
+  LQDA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: LQDA.L
+      - provider: stooq
+        symbol: lqda.uk
+  IUIT:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: IUIT.L
+      - provider: stooq
+        symbol: iuit.uk
+  IGLN:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: IGLN.L
+      - provider: stooq
+        symbol: igln.uk
+
+  # --- Bloque Investigación Multi-Rubro (22 ETFs US en USD) ---
+  SMH:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: SMH
+      - provider: stooq
+        symbol: smh.us
+  QQQM:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: QQQM
+      - provider: stooq
+        symbol: qqqm.us
+  XLK:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: XLK
+      - provider: stooq
+        symbol: xlk.us
+  COPX:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: COPX
+      - provider: stooq
+        symbol: copx.us
+  PICK:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: PICK
+      - provider: stooq
+        symbol: pick.us
+  GDX:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: GDX
+      - provider: stooq
+        symbol: gdx.us
+  XLE:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: XLE
+      - provider: stooq
+        symbol: xle.us
+  ICLN:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: ICLN
+      - provider: stooq
+        symbol: icln.us
+  TAN:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: TAN
+      - provider: stooq
+        symbol: tan.us
+  URA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: URA
+      - provider: stooq
+        symbol: ura.us
+  MOO:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: MOO
+      - provider: stooq
+        symbol: moo.us
+  DBA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: DBA
+      - provider: stooq
+        symbol: dba.us
+  VEGI:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: VEGI
+      - provider: stooq
+        symbol: vegi.us
+  XLV:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: XLV
+      - provider: stooq
+        symbol: xlv.us
+  IBB:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: IBB
+      - provider: stooq
+        symbol: ibb.us
+  IXJ:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: IXJ
+      - provider: stooq
+        symbol: ixj.us
+  XLF:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: XLF
+      - provider: stooq
+        symbol: xlf.us
+  KRE:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: KRE
+      - provider: stooq
+        symbol: kre.us
+  EUFN:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: EUFN
+      - provider: stooq
+        symbol: eufn.us
+  ITA:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: ITA
+      - provider: stooq
+        symbol: ita.us
+  XLI:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: XLI
+      - provider: stooq
+        symbol: xli.us
+  PAVE:
+    currency: USD
+    scale: 1.0
+    sources:
+      - provider: yfinance
+        symbol: PAVE
+      - provider: stooq
+        symbol: pave.us
+
+fx:
+  PEN/USD:
+    base_currency: PEN
+    quote_currency: USD
+    sources:
+      # BCRP TC Interbancario diario (PEN por 1 USD -> invertido a USD por 1 PEN)
+      - provider: bcrp
+        series: PD04637PD
+        invert: true
+      - provider: yfinance
+        symbol: PENUSD=X
+        invert: false
+      - provider: yfinance
+        symbol: USDPEN=X
+        invert: true
+      - provider: stooq
+        symbol: usdpen
+        invert: true
+  EUR/USD:
+    base_currency: EUR
+    quote_currency: USD
+    sources:
+      - provider: yfinance
+        symbol: EURUSD=X
+        invert: false
+      - provider: stooq
+        symbol: eurusd
+        invert: false
