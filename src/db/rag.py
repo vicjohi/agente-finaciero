@@ -22,6 +22,7 @@ _PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", re.DOTALL)
 _PDF_BT_BLOCK_RE = re.compile(rb"BT(.*?)ET", re.DOTALL)
 _PDF_LITERAL_RE = re.compile(rb"\((?:\\.|[^\\()])*\)")
 _SAFE_CATEGORY_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class TextEmbedder(Protocol):
@@ -404,13 +405,20 @@ def search_documents(
     lancedb_path: str | Path | None = None,
     top_k: int = 5,
     category: str | None = None,
+    max_doc_date: str | None = None,
     table_name: str = DEFAULT_TABLE_NAME,
     embedder: TextEmbedder | None = None,
 ) -> list[dict[str, Any]]:
-    """Realiza una búsqueda semántica en LanceDB sobre los fragmentos indexados."""
+    """Realiza una búsqueda semántica en LanceDB con filtro opcional point-in-time."""
     load_dotenv()
     if not query.strip() or top_k <= 0:
         return []
+
+    cutoff_date: str | None = None
+    if max_doc_date is not None and max_doc_date.strip():
+        cutoff_date = max_doc_date.strip()[:10]
+        if not _ISO_DATE_RE.match(cutoff_date):
+            raise ValueError(f"max_doc_date inválida (se esperaba YYYY-MM-DD): {max_doc_date!r}")
 
     import lancedb
 
@@ -427,14 +435,27 @@ def search_documents(
     query_vec = active_embedder.embed([query])[0]
 
     search_req = table.search([float(v) for v in query_vec])
+    where_clauses: list[str] = []
     if category:
         if not _SAFE_CATEGORY_RE.match(category):
             raise ValueError(f"Categoría inválida para filtro RAG: {category}")
-        search_req = search_req.where(f"category = '{category}'")
+        where_clauses.append(f"category = '{category}'")
+    if cutoff_date is not None:
+        where_clauses.append(f"doc_date <= '{cutoff_date}'")
+
+    if where_clauses:
+        expr = " AND ".join(where_clauses)
+        try:
+            search_req = search_req.where(expr, prefilter=True)
+        except TypeError:
+            search_req = search_req.where(expr)
 
     rows = search_req.limit(int(top_k)).to_list()
     results: list[dict[str, Any]] = []
     for row in rows:
+        doc_date = str(row.get("doc_date", ""))[:10]
+        if cutoff_date is not None and doc_date and doc_date > cutoff_date:
+            continue
         results.append(
             {
                 "source": row.get("source", ""),

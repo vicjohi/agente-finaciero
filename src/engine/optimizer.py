@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
@@ -369,3 +369,334 @@ def compute_portfolio_metrics_from_db(
     tickers = [str(t).upper() for t, w in weights.items() if float(w) > 0]
     prices = load_price_matrix(market_db_path, tickers=tickers)
     return compute_portfolio_metrics(prices, weights, risk_free_rate=risk_free_rate)
+
+
+def _clean_positive_price_frame(prices: pd.DataFrame) -> pd.DataFrame:
+    if prices is None or prices.empty:
+        return pd.DataFrame()
+    df = prices.copy()
+    df.columns = [str(c).strip().upper() for c in df.columns]
+    df = df.sort_index().ffill().dropna(how="any")
+    valid_cols = [c for c in df.columns if (df[c] > 0).all()]
+    return df[valid_cols] if valid_cols else pd.DataFrame()
+
+
+def _inverse_vol_fallback(aligned: pd.DataFrame) -> dict[str, float]:
+    cols = list(aligned.columns)
+    if not cols:
+        return {}
+    if len(cols) == 1:
+        return {cols[0]: 1.0}
+    rets = aligned.pct_change().dropna(how="any")
+    if rets.empty:
+        w = round(1.0 / len(cols), 6)
+        return {c: w for c in cols}
+    vols = rets.std(ddof=1)
+    inv_vols = {
+        str(c): (1.0 / float(vols[c])) if float(vols[c]) > _EPSILON and math.isfinite(float(vols[c])) else 0.0
+        for c in cols
+    }
+    total = sum(inv_vols.values())
+    if total <= 0:
+        w = round(1.0 / len(cols), 6)
+        return {c: w for c in cols}
+    return {c: round(v / total, 6) for c, v in inv_vols.items() if v > 0}
+
+
+def compute_relative_momentum_weights(
+    prices: pd.DataFrame,
+    *,
+    lookback: int = 60,
+    top_k: int | None = None,
+) -> dict[str, float]:
+    """Calcula pesos causales por momentum relativo positivo sobre lookback barras."""
+    if lookback < 1:
+        raise ValueError(f"lookback debe ser >= 1, se recibió {lookback}")
+    aligned = _clean_positive_price_frame(prices)
+    if aligned.empty or len(aligned) < 2:
+        return {}
+
+    eff_lookback = min(int(lookback), len(aligned) - 1)
+    mom_scores: list[tuple[str, float]] = []
+    for col in aligned.columns:
+        prev_px = float(aligned[col].iloc[-(eff_lookback + 1)])
+        curr_px = float(aligned[col].iloc[-1])
+        if prev_px <= 0 or not (math.isfinite(prev_px) and math.isfinite(curr_px)):
+            continue
+        ret = (curr_px / prev_px) - 1.0
+        if ret > 0.0 and math.isfinite(ret):
+            mom_scores.append((str(col), float(ret)))
+
+    if not mom_scores:
+        return {}
+
+    mom_scores.sort(key=lambda item: (-item[1], item[0]))
+    k = top_k if top_k is not None else max(1, math.ceil(len(aligned.columns) / 2))
+    selected = mom_scores[: max(1, int(k))]
+    total = sum(score for _, score in selected)
+    if total <= 0:
+        return {}
+    return {ticker: round(score / total, 6) for ticker, score in selected}
+
+
+def compute_hrp_weights(prices: pd.DataFrame) -> dict[str, float]:
+    """Calcula pesos Hierarchical Risk Parity (HRP) deterministas con PyPortfolioOpt."""
+    aligned = _clean_positive_price_frame(prices)
+    cols = list(aligned.columns)
+    if not cols or len(aligned) < 2:
+        return {}
+    if len(cols) == 1:
+        return {cols[0]: 1.0}
+
+    from pypfopt import HRPOpt, expected_returns
+
+    rets = expected_returns.returns_from_prices(aligned).dropna(how="any")
+    if len(rets) < 2:
+        return _inverse_vol_fallback(aligned)
+
+    try:
+        hrp = HRPOpt(rets)
+        hrp.optimize()
+        cleaned = hrp.clean_weights()
+        norm = _normalize_weights({str(k): float(v) for k, v in cleaned.items()})
+        if norm and all(math.isfinite(v) for v in norm.values()):
+            return {k: round(v, 6) for k, v in norm.items()}
+    except Exception:
+        pass
+    return _inverse_vol_fallback(aligned)
+
+
+def compute_black_litterman_weights(
+    prices: pd.DataFrame,
+    *,
+    views: dict[str, float] | None = None,
+    view_confidences: dict[str, float] | None = None,
+    risk_free_rate: float = 0.04,
+    max_weight: float = 1.0,
+) -> dict[str, float]:
+    """Calcula pesos Black-Litterman con shrinkage Ledoit-Wolf y PyPortfolioOpt."""
+    aligned = _clean_positive_price_frame(prices)
+    cols = list(aligned.columns)
+    if not cols or len(aligned) < 2:
+        return {}
+    if len(cols) == 1:
+        return {cols[0]: 1.0}
+
+    from pypfopt import EfficientFrontier, black_litterman, risk_models
+
+    try:
+        cov = risk_models.CovarianceShrinkage(aligned, frequency=252).ledoit_wolf()
+    except Exception:
+        cov = risk_models.sample_cov(aligned, frequency=252)
+
+    market_caps = pd.Series(1.0, index=cols, dtype=float)
+    market_prior = black_litterman.market_implied_prior_returns(
+        market_caps,
+        risk_aversion=2.5,
+        cov_matrix=cov,
+    )
+
+    resolved_views: dict[str, float] = {}
+    conf_list: list[float] = []
+    if views:
+        for raw_t, raw_v in views.items():
+            t = str(raw_t).strip().upper()
+            if t in cols and math.isfinite(float(raw_v)):
+                resolved_views[t] = float(raw_v)
+                conf = float((view_confidences or {}).get(t, 0.5))
+                conf_list.append(max(0.05, min(0.99, conf)))
+    else:
+        rets = aligned.pct_change().dropna(how="any")
+        ann_mean = (rets.mean() * 252.0).clip(lower=-0.30, upper=0.30)
+        for c in cols:
+            prior_v = float(market_prior.get(c, 0.06))
+            est_v = float(ann_mean.get(c, prior_v))
+            resolved_views[c] = 0.5 * prior_v + 0.5 * est_v
+            conf = float((view_confidences or {}).get(c, 0.5))
+            conf_list.append(max(0.05, min(0.99, conf)))
+
+    if not resolved_views:
+        return _inverse_vol_fallback(aligned)
+
+    try:
+        bl = black_litterman.BlackLittermanModel(
+            cov,
+            pi=market_prior,
+            absolute_views=resolved_views,
+            omega="idzorek",
+            view_confidences=conf_list,
+        )
+        ret_bl = bl.bl_returns()
+        cov_bl = bl.bl_cov()
+        eff_max_w = max(float(max_weight), (1.0 / len(cols)) + 1e-4)
+        ef = EfficientFrontier(ret_bl, cov_bl, weight_bounds=(0.0, min(1.0, eff_max_w)))
+        if float(ret_bl.max()) > float(risk_free_rate):
+            try:
+                ef.max_sharpe(risk_free_rate=risk_free_rate)
+            except Exception:
+                ef = EfficientFrontier(ret_bl, cov_bl, weight_bounds=(0.0, min(1.0, eff_max_w)))
+                ef.min_volatility()
+        else:
+            ef.min_volatility()
+        cleaned = ef.clean_weights()
+        norm = _normalize_weights({str(k): float(v) for k, v in cleaned.items()})
+        if norm and all(math.isfinite(v) for v in norm.values()):
+            return {k: round(v, 6) for k, v in norm.items()}
+    except Exception:
+        pass
+    return _inverse_vol_fallback(aligned)
+
+
+def apply_volatility_regime_filter(
+    weights: dict[str, float],
+    *,
+    satellite_tickers: Sequence[str],
+    realized_vol: float | None = None,
+    vix_level: float | None = None,
+    vol_threshold: float = 0.22,
+    vix_threshold: float = 25.0,
+    risk_off_scale: float = 0.0,
+    defensive_ticker: str | None = None,
+) -> tuple[dict[str, float], bool]:
+    """Escala exposición satélite hacia activo defensivo si volatilidad o VIX superan umbral."""
+    if not (0.0 <= risk_off_scale <= 1.0):
+        raise ValueError(f"risk_off_scale debe estar en [0, 1], se recibió {risk_off_scale}")
+
+    vol_breach = (
+        realized_vol is not None
+        and math.isfinite(float(realized_vol))
+        and float(realized_vol) > float(vol_threshold)
+    )
+    vix_breach = (
+        vix_level is not None
+        and math.isfinite(float(vix_level))
+        and float(vix_level) > float(vix_threshold)
+    )
+    risk_off = bool(vol_breach or vix_breach)
+
+    out = {str(k).upper(): max(0.0, float(v)) for k, v in weights.items() if float(v) > 0}
+    if not risk_off:
+        return out, False
+
+    sat_set = {str(t).strip().upper() for t in satellite_tickers if str(t).strip()}
+    freed = 0.0
+    for t in list(out.keys()):
+        if t in sat_set:
+            kept = out[t] * float(risk_off_scale)
+            freed += out[t] - kept
+            if kept > _EPSILON:
+                out[t] = round(kept, 6)
+            else:
+                out.pop(t, None)
+
+    if defensive_ticker and freed > _EPSILON:
+        def_t = str(defensive_ticker).strip().upper()
+        out[def_t] = round(out.get(def_t, 0.0) + freed, 6)
+
+    return out, True
+
+
+def project_core_satellite_weights(
+    core_weights: dict[str, float],
+    raw_satellite_weights: dict[str, float],
+    *,
+    policy: dict[str, Any] | None = None,
+    policy_path: str | Path | None = None,
+    satellite_budget: float | None = None,
+    defensive_ticker: str | None = None,
+) -> tuple[dict[str, float], ValidationResult]:
+    """Protege el bloque Núcleo y aplica los topes de Satélite definidos en politica.yaml."""
+    cfg = policy if policy is not None else load_policy(policy_path)
+    etf_lookup = _build_etf_lookup(cfg)
+    bloques = cfg.get("bloques", {})
+    nucleo_cfg = bloques.get("nucleo", {})
+    sat_cfg = bloques.get("satelites", {})
+
+    nucleo_min = float(nucleo_cfg.get("min", 0.70))
+    nucleo_max = float(nucleo_cfg.get("max", 0.90))
+    sat_max_total = float(sat_cfg.get("max_total", 0.25))
+    sat_max_asset = float(sat_cfg.get("max_por_activo", 0.05))
+
+    norm_core = _normalize_weights(core_weights)
+    if not norm_core:
+        raise ValueError("core_weights debe contener al menos un activo positivo.")
+
+    requested_sat_budget = (
+        float(satellite_budget)
+        if satellite_budget is not None
+        else min(sat_max_total, max(0.0, 1.0 - max(nucleo_min, min(nucleo_max, 0.80))))
+    )
+    sat_budget = min(sat_max_total, max(0.0, requested_sat_budget))
+    core_target = max(nucleo_min, min(nucleo_max, 1.0 - sat_budget))
+    sat_budget = min(sat_budget, max(0.0, 1.0 - core_target))
+
+    projected: dict[str, float] = {
+        t: round(w * core_target, 6) for t, w in norm_core.items()
+    }
+
+    # Asignación satélite acotada por max_por_activo con redistribución iterativa.
+    core_set = set(norm_core.keys())
+    clean_sat = {
+        str(k).upper(): max(0.0, float(v))
+        for k, v in raw_satellite_weights.items()
+        if str(k).upper() not in core_set and float(v) > 0
+    }
+    sat_alloc: dict[str, float] = {}
+    remaining = sat_budget
+    pool = dict(clean_sat)
+
+    while pool and remaining > _EPSILON:
+        pool_sum = sum(pool.values())
+        if pool_sum <= _EPSILON:
+            break
+        capped_any = False
+        next_pool: dict[str, float] = {}
+        for ticker, weight in pool.items():
+            share = remaining * (weight / pool_sum)
+            headroom = max(0.0, sat_max_asset - sat_alloc.get(ticker, 0.0))
+            if share >= headroom - _EPSILON:
+                sat_alloc[ticker] = round(sat_alloc.get(ticker, 0.0) + headroom, 6)
+                remaining -= headroom
+                capped_any = True
+            else:
+                next_pool[ticker] = weight
+        if not capped_any:
+            for ticker, weight in pool.items():
+                alloc = remaining * (weight / pool_sum)
+                sat_alloc[ticker] = round(sat_alloc.get(ticker, 0.0) + alloc, 6)
+            remaining = 0.0
+            break
+        pool = next_pool
+
+    for ticker, w in sat_alloc.items():
+        if w > _EPSILON:
+            projected[ticker] = round(projected.get(ticker, 0.0) + w, 6)
+
+    sat_used = sum(sat_alloc.values())
+    leftover = max(0.0, 1.0 - core_target - sat_used)
+    added_to_nucleo = 0.0
+    if defensive_ticker and leftover > _EPSILON:
+        def_t = str(defensive_ticker).strip().upper()
+        def_bloque = str(etf_lookup.get(def_t, {}).get("bloque", "liquidez"))
+        if def_bloque == "nucleo":
+            room = max(0.0, nucleo_max - core_target)
+            add_w = min(leftover, room)
+            if add_w > _EPSILON:
+                projected[def_t] = round(projected.get(def_t, 0.0) + add_w, 6)
+                added_to_nucleo = add_w
+        elif def_bloque != "satelites":
+            projected[def_t] = round(projected.get(def_t, 0.0) + leftover, 6)
+
+    asset_ters = {
+        t: float(etf_lookup[t]["ter"])
+        for t in projected
+        if t in etf_lookup and "ter" in etf_lookup[t]
+    }
+    nucleo_total = core_target + added_to_nucleo
+    validation = validate_portfolio(
+        policy=cfg,
+        block_weights={"nucleo": round(nucleo_total, 6), "satelites": round(sat_used, 6)},
+        satellite_weights=sat_alloc if sat_alloc else None,
+        asset_ters=asset_ters if asset_ters else None,
+    )
+    return projected, validation

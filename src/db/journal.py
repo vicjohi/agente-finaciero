@@ -7,7 +7,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from dotenv import load_dotenv
 
@@ -128,6 +128,96 @@ CREATE TABLE IF NOT EXISTS hypothesis_reviews (
 
 CREATE INDEX IF NOT EXISTS idx_hypothesis_reviews_created_at
     ON hypothesis_reviews (created_at);
+
+CREATE TABLE IF NOT EXISTS sector_playbooks (
+    sector TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL,
+    last_as_of TEXT NOT NULL DEFAULT '',
+    review_count INTEGER NOT NULL DEFAULT 0,
+    confirmed_count INTEGER NOT NULL DEFAULT 0,
+    dominant_causes_json TEXT NOT NULL DEFAULT '{}',
+    dated_evidence_rules_json TEXT NOT NULL DEFAULT '[]',
+    unconfirmed_hypotheses_json TEXT NOT NULL DEFAULT '[]',
+    latest_metrics_json TEXT NOT NULL DEFAULT '{}',
+    playbook_markdown TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS batch_sweeps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    capital_pen REAL NOT NULL,
+    horizons_json TEXT NOT NULL,
+    n_portfolios INTEGER NOT NULL,
+    n_evaluations INTEGER NOT NULL,
+    config_json TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    summary_markdown TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_batch_sweeps_created_at
+    ON batch_sweeps (created_at);
+
+CREATE TABLE IF NOT EXISTS batch_sweep_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sweep_id INTEGER NOT NULL REFERENCES batch_sweeps(id),
+    portfolio_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    horizon_days INTEGER NOT NULL,
+    policy_compliant INTEGER NOT NULL,
+    n_etfs INTEGER NOT NULL,
+    rebalance_days INTEGER NOT NULL,
+    weights_json TEXT NOT NULL,
+    n_windows INTEGER NOT NULL,
+    median_return_pen REAL NOT NULL,
+    median_return_usd REAL NOT NULL,
+    median_fx_contrib_pen REAL NOT NULL,
+    median_cagr_usd REAL NOT NULL,
+    median_calmar REAL NOT NULL,
+    median_sortino REAL NOT NULL,
+    p90_max_drawdown REAL NOT NULL,
+    win_rate_vs_benchmark REAL NOT NULL,
+    win_rate_vs_pen_cash REAL NOT NULL,
+    median_total_cost_pct REAL NOT NULL,
+    composite_score REAL NOT NULL,
+    overall_rank INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_batch_sweep_results_sweep_horizon
+    ON batch_sweep_results (sweep_id, horizon_days, overall_rank);
+
+CREATE TABLE IF NOT EXISTS forward_cohorts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    source_sweep_id INTEGER REFERENCES batch_sweeps(id),
+    start_date TEXT NOT NULL,
+    capital_pen REAL NOT NULL,
+    start_fx_pen_usd REAL NOT NULL,
+    cost_config_json TEXT NOT NULL DEFAULT '{}',
+    target_horizons_json TEXT NOT NULL DEFAULT '[30, 60, 90, 120]',
+    status TEXT NOT NULL DEFAULT 'active'
+);
+
+CREATE TABLE IF NOT EXISTS forward_cohort_portfolios (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cohort_id INTEGER NOT NULL REFERENCES forward_cohorts(id),
+    portfolio_id TEXT NOT NULL,
+    family TEXT NOT NULL,
+    policy_compliant INTEGER NOT NULL,
+    rebalance_days INTEGER NOT NULL DEFAULT 0,
+    n_etfs INTEGER NOT NULL,
+    weights_json TEXT NOT NULL,
+    entry_prices_json TEXT NOT NULL,
+    shares_json TEXT NOT NULL,
+    entry_cost_usd REAL NOT NULL,
+    entry_cost_pct REAL NOT NULL,
+    initial_invested_usd REAL NOT NULL,
+    backtest_ref_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(cohort_id, portfolio_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_forward_cohort_portfolios_cohort
+    ON forward_cohort_portfolios (cohort_id, family, portfolio_id);
 """
 
 
@@ -746,3 +836,488 @@ def get_hypothesis_reviews(
         }
         for r in rows
     ]
+
+
+def upsert_sector_playbook(
+    db_path: str | Path | None = None,
+    *,
+    sector: str,
+    last_as_of: str = "",
+    review_count: int = 0,
+    confirmed_count: int = 0,
+    dominant_causes: dict[str, int] | None = None,
+    dated_evidence_rules: list[str] | None = None,
+    unconfirmed_hypotheses: list[str] | None = None,
+    latest_metrics: dict[str, Any] | None = None,
+    playbook_markdown: str,
+    updated_at: datetime | None = None,
+) -> str:
+    """Inserta o actualiza de forma idempotente el Playbook resumido de un rubro."""
+    norm_sector = sector.strip().lower()
+    if not norm_sector:
+        raise ValueError("sector no puede estar vacío.")
+
+    resolved = init_journal_db(db_path)
+    ts = _utc_iso(updated_at)
+    with _connect_journal(resolved, read_only=False) as conn:
+        conn.execute(
+            """
+            INSERT INTO sector_playbooks (
+                sector, updated_at, last_as_of, review_count, confirmed_count,
+                dominant_causes_json, dated_evidence_rules_json,
+                unconfirmed_hypotheses_json, latest_metrics_json, playbook_markdown
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sector) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                last_as_of = excluded.last_as_of,
+                review_count = excluded.review_count,
+                confirmed_count = excluded.confirmed_count,
+                dominant_causes_json = excluded.dominant_causes_json,
+                dated_evidence_rules_json = excluded.dated_evidence_rules_json,
+                unconfirmed_hypotheses_json = excluded.unconfirmed_hypotheses_json,
+                latest_metrics_json = excluded.latest_metrics_json,
+                playbook_markdown = excluded.playbook_markdown
+            """,
+            (
+                norm_sector,
+                ts,
+                str(last_as_of or "")[:10],
+                int(review_count),
+                int(confirmed_count),
+                json.dumps(dominant_causes or {}, ensure_ascii=False, sort_keys=True),
+                json.dumps(dated_evidence_rules or [], ensure_ascii=False),
+                json.dumps(unconfirmed_hypotheses or [], ensure_ascii=False),
+                json.dumps(latest_metrics or {}, ensure_ascii=False, sort_keys=True),
+                playbook_markdown.strip(),
+            ),
+        )
+    return norm_sector
+
+
+def _row_to_sector_playbook(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "sector": r["sector"],
+        "updated_at": r["updated_at"],
+        "last_as_of": r["last_as_of"],
+        "review_count": int(r["review_count"]),
+        "confirmed_count": int(r["confirmed_count"]),
+        "dominant_causes": json.loads(r["dominant_causes_json"] or "{}"),
+        "dated_evidence_rules": json.loads(r["dated_evidence_rules_json"] or "[]"),
+        "unconfirmed_hypotheses": json.loads(r["unconfirmed_hypotheses_json"] or "[]"),
+        "latest_metrics": json.loads(r["latest_metrics_json"] or "{}"),
+        "playbook_markdown": r["playbook_markdown"],
+    }
+
+
+def get_sector_playbook(
+    db_path: str | Path | None,
+    sector: str,
+) -> dict[str, Any] | None:
+    """Consulta el Playbook de un rubro en journal.db (:ro)."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return None
+    norm_sector = sector.strip().lower()
+    if not norm_sector:
+        return None
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sector_playbooks'"
+        ).fetchone()
+        if not has_table:
+            return None
+        row = conn.execute(
+            "SELECT * FROM sector_playbooks WHERE sector = ?",
+            (norm_sector,),
+        ).fetchone()
+    return _row_to_sector_playbook(row) if row is not None else None
+
+
+def list_sector_playbooks(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Lista todos los Playbooks por rubro ordenados por actualización reciente."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sector_playbooks'"
+        ).fetchone()
+        if not has_table:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM sector_playbooks ORDER BY updated_at DESC, sector ASC"
+        ).fetchall()
+    return [_row_to_sector_playbook(r) for r in rows]
+
+
+def create_batch_sweep(
+    db_path: str | Path | None = None,
+    *,
+    capital_pen: float,
+    horizons: list[int] | tuple[int, ...],
+    n_portfolios: int,
+    n_evaluations: int,
+    config: dict[str, Any],
+    summary: dict[str, Any],
+    summary_markdown: str,
+    results: list[dict[str, Any]],
+    created_at: datetime | None = None,
+) -> int:
+    """Persiste cabecera y resultados agregados de un barrido estratificado en una transacción."""
+    resolved = init_journal_db(db_path)
+    ts = _utc_iso(created_at)
+    horizons_json = json.dumps([int(h) for h in horizons], ensure_ascii=False)
+    config_json = json.dumps(config or {}, ensure_ascii=False, sort_keys=True)
+    summary_json = json.dumps(summary or {}, ensure_ascii=False, sort_keys=True)
+
+    with _connect_journal(resolved, read_only=False) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO batch_sweeps (
+                created_at, capital_pen, horizons_json, n_portfolios, n_evaluations,
+                config_json, summary_json, summary_markdown
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                float(capital_pen),
+                horizons_json,
+                int(n_portfolios),
+                int(n_evaluations),
+                config_json,
+                summary_json,
+                summary_markdown.strip(),
+            ),
+        )
+        sweep_id = int(cursor.lastrowid)
+        if results:
+            rows_payload = [
+                (
+                    sweep_id,
+                    str(r["portfolio_id"]),
+                    str(r["family"]),
+                    int(r["horizon_days"]),
+                    1 if bool(r["policy_compliant"]) else 0,
+                    int(r["n_etfs"]),
+                    int(r["rebalance_days"]),
+                    json.dumps(r.get("weights") or {}, ensure_ascii=False, sort_keys=True),
+                    int(r["n_windows"]),
+                    float(r["median_return_pen"]),
+                    float(r["median_return_usd"]),
+                    float(r["median_fx_contrib_pen"]),
+                    float(r["median_cagr_usd"]),
+                    float(r["median_calmar"]),
+                    float(r["median_sortino"]),
+                    float(r["p90_max_drawdown"]),
+                    float(r["win_rate_vs_benchmark"]),
+                    float(r["win_rate_vs_pen_cash"]),
+                    float(r["median_total_cost_pct"]),
+                    float(r["composite_score"]),
+                    int(r["overall_rank"]),
+                )
+                for r in results
+            ]
+            conn.executemany(
+                """
+                INSERT INTO batch_sweep_results (
+                    sweep_id, portfolio_id, family, horizon_days, policy_compliant,
+                    n_etfs, rebalance_days, weights_json, n_windows,
+                    median_return_pen, median_return_usd, median_fx_contrib_pen,
+                    median_cagr_usd, median_calmar, median_sortino,
+                    p90_max_drawdown, win_rate_vs_benchmark, win_rate_vs_pen_cash,
+                    median_total_cost_pct, composite_score, overall_rank
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_payload,
+            )
+    return sweep_id
+
+
+def _row_to_batch_sweep(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(r["id"]),
+        "created_at": r["created_at"],
+        "capital_pen": float(r["capital_pen"]),
+        "horizons": json.loads(r["horizons_json"] or "[]"),
+        "n_portfolios": int(r["n_portfolios"]),
+        "n_evaluations": int(r["n_evaluations"]),
+        "config": json.loads(r["config_json"] or "{}"),
+        "summary": json.loads(r["summary_json"] or "{}"),
+        "summary_markdown": r["summary_markdown"],
+    }
+
+
+def get_batch_sweep(db_path: str | Path | None, sweep_id: int) -> dict[str, Any] | None:
+    """Consulta la cabecera y resumen de un barrido en journal.db (:ro)."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return None
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_sweeps'"
+        ).fetchone()
+        if not has_table:
+            return None
+        row = conn.execute(
+            "SELECT * FROM batch_sweeps WHERE id = ?",
+            (int(sweep_id),),
+        ).fetchone()
+    return _row_to_batch_sweep(row) if row is not None else None
+
+
+def list_batch_sweeps(db_path: str | Path | None = None, *, limit: int = 10) -> list[dict[str, Any]]:
+    """Lista barridos registrados en journal.db (:ro)."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_sweeps'"
+        ).fetchone()
+        if not has_table:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM batch_sweeps ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [_row_to_batch_sweep(r) for r in rows]
+
+
+def get_batch_sweep_results(
+    db_path: str | Path | None,
+    sweep_id: int,
+    *,
+    horizon_days: int | None = None,
+    policy_compliant: bool | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Consulta resultados rankeados de un barrido en journal.db (:ro)."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    clauses = ["sweep_id = ?"]
+    params: list[Any] = [int(sweep_id)]
+    if horizon_days is not None:
+        clauses.append("horizon_days = ?")
+        params.append(int(horizon_days))
+    if policy_compliant is not None:
+        clauses.append("policy_compliant = ?")
+        params.append(1 if policy_compliant else 0)
+    where_sql = " AND ".join(clauses)
+    params.append(int(limit))
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_sweep_results'"
+        ).fetchone()
+        if not has_table:
+            return []
+        rows = conn.execute(
+            f"""
+            SELECT * FROM batch_sweep_results
+            WHERE {where_sql}
+            ORDER BY horizon_days ASC, overall_rank ASC, id ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "sweep_id": int(r["sweep_id"]),
+            "portfolio_id": r["portfolio_id"],
+            "family": r["family"],
+            "horizon_days": int(r["horizon_days"]),
+            "policy_compliant": bool(r["policy_compliant"]),
+            "n_etfs": int(r["n_etfs"]),
+            "rebalance_days": int(r["rebalance_days"]),
+            "weights": json.loads(r["weights_json"] or "{}"),
+            "n_windows": int(r["n_windows"]),
+            "median_return_pen": float(r["median_return_pen"]),
+            "median_return_usd": float(r["median_return_usd"]),
+            "median_fx_contrib_pen": float(r["median_fx_contrib_pen"]),
+            "median_cagr_usd": float(r["median_cagr_usd"]),
+            "median_calmar": float(r["median_calmar"]),
+            "median_sortino": float(r["median_sortino"]),
+            "p90_max_drawdown": float(r["p90_max_drawdown"]),
+            "win_rate_vs_benchmark": float(r["win_rate_vs_benchmark"]),
+            "win_rate_vs_pen_cash": float(r["win_rate_vs_pen_cash"]),
+            "median_total_cost_pct": float(r["median_total_cost_pct"]),
+            "composite_score": float(r["composite_score"]),
+            "overall_rank": int(r["overall_rank"]),
+        }
+        for r in rows
+    ]
+
+
+def create_forward_cohort(
+    db_path: str | Path | None = None,
+    *,
+    name: str,
+    source_sweep_id: int | None,
+    start_date: str,
+    capital_pen: float,
+    start_fx_pen_usd: float,
+    cost_config: dict[str, Any],
+    portfolios: list[dict[str, Any]],
+    target_horizons: Sequence[int] | tuple[int, ...] = (30, 60, 90, 120),
+    created_at: datetime | None = None,
+) -> tuple[int, bool]:
+    """Crea una cohorte forward-test de forma idempotente por nombre."""
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("name de cohorte no puede estar vacío.")
+
+    resolved = init_journal_db(db_path)
+    ts = _utc_iso(created_at)
+    horizons_json = json.dumps([int(h) for h in target_horizons], ensure_ascii=False)
+    cost_json = json.dumps(cost_config or {}, ensure_ascii=False, sort_keys=True)
+
+    with _connect_journal(resolved, read_only=False) as conn:
+        existing = conn.execute(
+            "SELECT id FROM forward_cohorts WHERE name = ?",
+            (clean_name,),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["id"]), False
+
+        cursor = conn.execute(
+            """
+            INSERT INTO forward_cohorts (
+                name, created_at, source_sweep_id, start_date, capital_pen,
+                start_fx_pen_usd, cost_config_json, target_horizons_json, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')
+            """,
+            (
+                clean_name,
+                ts,
+                int(source_sweep_id) if source_sweep_id is not None else None,
+                str(start_date)[:10],
+                float(capital_pen),
+                float(start_fx_pen_usd),
+                cost_json,
+                horizons_json,
+            ),
+        )
+        cohort_id = int(cursor.lastrowid)
+        if portfolios:
+            rows_payload = [
+                (
+                    cohort_id,
+                    str(p["portfolio_id"]),
+                    str(p["family"]),
+                    1 if bool(p["policy_compliant"]) else 0,
+                    int(p.get("rebalance_days", 0)),
+                    int(p["n_etfs"]),
+                    json.dumps(p.get("weights") or {}, ensure_ascii=False, sort_keys=True),
+                    json.dumps(p.get("entry_prices") or {}, ensure_ascii=False, sort_keys=True),
+                    json.dumps(p.get("shares") or {}, ensure_ascii=False, sort_keys=True),
+                    float(p["entry_cost_usd"]),
+                    float(p["entry_cost_pct"]),
+                    float(p["initial_invested_usd"]),
+                    json.dumps(p.get("backtest_ref") or {}, ensure_ascii=False, sort_keys=True),
+                )
+                for p in portfolios
+            ]
+            conn.executemany(
+                """
+                INSERT INTO forward_cohort_portfolios (
+                    cohort_id, portfolio_id, family, policy_compliant,
+                    rebalance_days, n_etfs, weights_json, entry_prices_json,
+                    shares_json, entry_cost_usd, entry_cost_pct,
+                    initial_invested_usd, backtest_ref_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_payload,
+            )
+    return cohort_id, True
+
+
+def _row_to_forward_cohort_header(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(r["id"]),
+        "name": r["name"],
+        "created_at": r["created_at"],
+        "source_sweep_id": int(r["source_sweep_id"]) if r["source_sweep_id"] is not None else None,
+        "start_date": r["start_date"],
+        "capital_pen": float(r["capital_pen"]),
+        "start_fx_pen_usd": float(r["start_fx_pen_usd"]),
+        "cost_config": json.loads(r["cost_config_json"] or "{}"),
+        "target_horizons": json.loads(r["target_horizons_json"] or "[30, 60, 90, 120]"),
+        "status": r["status"],
+    }
+
+
+def get_forward_cohort(
+    db_path: str | Path | None,
+    name: str,
+) -> dict[str, Any] | None:
+    """Consulta una cohorte forward-test y sus carteras en journal.db (:ro)."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return None
+    clean_name = name.strip()
+    if not clean_name:
+        return None
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='forward_cohorts'"
+        ).fetchone()
+        if not has_table:
+            return None
+        row = conn.execute(
+            "SELECT * FROM forward_cohorts WHERE name = ?",
+            (clean_name,),
+        ).fetchone()
+        if row is None:
+            return None
+        cohort = _row_to_forward_cohort_header(row)
+        p_rows = conn.execute(
+            """
+            SELECT * FROM forward_cohort_portfolios
+            WHERE cohort_id = ?
+            ORDER BY id ASC
+            """,
+            (cohort["id"],),
+        ).fetchall()
+    cohort["portfolios"] = [
+        {
+            "id": int(p["id"]),
+            "cohort_id": int(p["cohort_id"]),
+            "portfolio_id": p["portfolio_id"],
+            "family": p["family"],
+            "policy_compliant": bool(p["policy_compliant"]),
+            "rebalance_days": int(p["rebalance_days"]),
+            "n_etfs": int(p["n_etfs"]),
+            "weights": json.loads(p["weights_json"] or "{}"),
+            "entry_prices": json.loads(p["entry_prices_json"] or "{}"),
+            "shares": json.loads(p["shares_json"] or "{}"),
+            "entry_cost_usd": float(p["entry_cost_usd"]),
+            "entry_cost_pct": float(p["entry_cost_pct"]),
+            "initial_invested_usd": float(p["initial_invested_usd"]),
+            "backtest_ref": json.loads(p["backtest_ref_json"] or "{}"),
+        }
+        for p in p_rows
+    ]
+    return cohort
+
+
+def list_forward_cohorts(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Lista todas las cohortes forward-test registradas en journal.db (:ro)."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='forward_cohorts'"
+        ).fetchone()
+        if not has_table:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM forward_cohorts ORDER BY id DESC"
+        ).fetchall()
+    return [_row_to_forward_cohort_header(r) for r in rows]

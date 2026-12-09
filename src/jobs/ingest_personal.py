@@ -254,6 +254,9 @@ def ingest_csv_files(
         seen_in_batch: set[str] = set()
         for path in valid_files:
             for row in _read_csv_rows(path):
+                account_id = str(row.get("account_id", "")).strip()
+                if not account_id:
+                    raise ValueError(f"Fila sin account_id en {path}")
                 tx_hash = compute_tx_hash(row)
                 if tx_hash in existing_hashes or tx_hash in seen_in_batch:
                     stats["duplicates"] += 1
@@ -328,7 +331,11 @@ def collect_csv_files(inbox_dir: str | Path | None = None) -> list[Path]:
     resolved_inbox = Path(inbox_dir or DEFAULT_INBOX_DIR)
     if not resolved_inbox.is_dir():
         return []
-    return sorted(p for p in resolved_inbox.rglob("*.csv") if p.is_file())
+    return sorted(
+        p
+        for p in resolved_inbox.rglob("*.csv")
+        if p.is_file() and "raw" not in p.relative_to(resolved_inbox).parts
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

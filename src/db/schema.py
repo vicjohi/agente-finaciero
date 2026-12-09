@@ -50,6 +50,99 @@ CREATE TABLE IF NOT EXISTS fx_rates (
 
 CREATE INDEX IF NOT EXISTS idx_fx_rates_date
     ON fx_rates (date);
+
+CREATE TABLE IF NOT EXISTS exogenous_series (
+    series_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    value REAL NOT NULL,
+    unit TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'fred',
+    PRIMARY KEY (series_id, date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_exogenous_series_domain_date
+    ON exogenous_series (domain, date);
+
+CREATE TABLE IF NOT EXISTS crowd_sentiment (
+    sector TEXT NOT NULL,
+    ticker TEXT NOT NULL DEFAULT '_SECTOR_',
+    metric_name TEXT NOT NULL,
+    date TEXT NOT NULL,
+    score REAL NOT NULL,
+    raw_value REAL,
+    sample_size INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'local',
+    PRIMARY KEY (sector, ticker, metric_name, date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_crowd_sentiment_sector_date
+    ON crowd_sentiment (sector, date);
+
+CREATE TABLE IF NOT EXISTS event_catalysts (
+    event_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    region TEXT NOT NULL DEFAULT 'GLOBAL',
+    sectors_json TEXT NOT NULL DEFAULT '[]',
+    severity REAL NOT NULL DEFAULT 0.0,
+    sentiment_score REAL NOT NULL DEFAULT 0.0,
+    summary TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'rss',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (event_id, date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_catalysts_domain_date
+    ON event_catalysts (domain, date);
+
+CREATE VIEW IF NOT EXISTS v_exogenous_latest AS
+SELECT
+    e.series_id,
+    e.date,
+    e.domain,
+    e.value,
+    e.unit,
+    e.source
+FROM exogenous_series e
+WHERE e.date = (
+    SELECT MAX(e2.date)
+    FROM exogenous_series e2
+    WHERE e2.series_id = e.series_id
+);
+
+CREATE VIEW IF NOT EXISTS v_crowd_sentiment_latest AS
+SELECT
+    c.sector,
+    c.ticker,
+    c.metric_name,
+    c.date,
+    c.score,
+    c.raw_value,
+    c.sample_size,
+    c.source
+FROM crowd_sentiment c
+WHERE c.date = (
+    SELECT MAX(c2.date)
+    FROM crowd_sentiment c2
+    WHERE c2.sector = c.sector
+      AND c2.ticker = c.ticker
+      AND c2.metric_name = c.metric_name
+);
+
+CREATE VIEW IF NOT EXISTS v_event_catalysts AS
+SELECT
+    event_id,
+    date,
+    domain,
+    region,
+    sectors_json,
+    severity,
+    sentiment_score,
+    summary,
+    source,
+    metadata_json
+FROM event_catalysts;
 """
 
 _PERSONAL_TABLES_SQL = """

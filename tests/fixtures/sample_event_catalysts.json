@@ -1,0 +1,49 @@
+[
+  {
+    "event_id": "ev-pol-tariffs-2026",
+    "date": "2026-10-05",
+    "domain": "politico",
+    "region": "US",
+    "sectors": ["tecnologia", "defensa_industrial"],
+    "severity": 0.75,
+    "sentiment_score": -0.45,
+    "summary": "Restricciones de exportación a semiconductores avanzados.",
+    "source": "reuters_rss",
+    "metadata": {"impact": "supply_chain"}
+  },
+  {
+    "date": "2026-10-10",
+    "domain": "climatico",
+    "region": "LATAM",
+    "sectors": ["agro_alimentos", "mineria_metales"],
+    "severity": 0.85,
+    "sentiment_score": -0.6,
+    "summary": "Boletín NOAA confirma El Niño moderado en el Pacífico ecuatorial.",
+    "source": "noaa_cpc",
+    "metadata": {"oni": 1.05}
+  },
+  {
+    "event_id": "ev-macro-fed-2026",
+    "date": "2026-10-12",
+    "domain": "macro",
+    "region": "US",
+    "sectors": ["renta_fija_liquidez", "finanzas"],
+    "severity": 0.65,
+    "sentiment_score": 0.25,
+    "summary": "Reserva Federal mantiene tasa estable y señala pausa gradual.",
+    "source": "fed_press",
+    "metadata": {"series": "FEDFUNDS"}
+  },
+  {
+    "event_id": "ev-future-cutoff-2026",
+    "date": "2026-10-20",
+    "domain": "macro",
+    "region": "GLOBAL",
+    "sectors": ["energia"],
+    "severity": 0.9,
+    "sentiment_score": -0.7,
+    "summary": "Evento posterior a la fecha de corte as_of para probar filtro point-in-time.",
+    "source": "synthetic",
+    "metadata": {"test_only": true}
+  }
+]

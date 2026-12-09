@@ -19,6 +19,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rubros", default=None, help="Ruta a config/rubros.yaml.")
     parser.add_argument("--dsn", default=None, help="DSN explícito de TimescaleDB.")
     parser.add_argument(
+        "--as-of",
+        default=None,
+        help="Fecha de corte point-in-time (YYYY-MM-DD, excluye datos posteriores).",
+    )
+    parser.add_argument(
+        "--compute-crowd",
+        action="store_true",
+        help="Calcula métricas de masas en memoria desde prices_daily (:ro) al sincronizar.",
+    )
+    parser.add_argument(
         "--init-schema",
         action="store_true",
         help="Aplica sql/timescaledb/init.sql antes de sincronizar.",
@@ -47,12 +57,15 @@ def main(
         dsn=args.dsn,
         rubros_path=args.rubros,
         conn=conn,
+        as_of=args.as_of,
+        compute_crowd=args.compute_crowd,
         dry_run=args.dry_run,
     )
     mode_tag = "DRY_RUN" if args.dry_run else "SYNCED"
     print(
         f"[timescale-sync] {mode_tag} "
-        f"prices={stats['prices_synced']} exogenous={stats['exogenous_synced']}"
+        f"prices={stats['prices_synced']} exogenous={stats['exogenous_synced']} "
+        f"crowd={stats['crowd_synced']} events={stats['events_synced']}"
     )
     return 0
 

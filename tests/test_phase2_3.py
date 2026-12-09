@@ -26,6 +26,7 @@ from src.engine.validator import (
 )
 from src.jobs.ingest_docs import ingest_documents
 from src.jobs.ingest_personal import (
+    collect_csv_files,
     ingest_csv_files,
     upsert_fx_reference,
 )
@@ -395,3 +396,29 @@ def test_validator_aprobacion_y_rechazos_deterministas() -> None:
         "SATELITE_ASSET_ABOVE_MAX",
         "TRADE_COST_EXCEEDED",
     }.issubset(codes)
+
+
+def test_collect_csv_files_ignora_raw_y_dry_run_valida_account_id(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    raw_dir = inbox / "raw"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "interbank_prueba.csv").write_text(
+        "Fecha;Descripcion;Cargo\n01/12/2026;Compra;10.00\n",
+        encoding="utf-8",
+    )
+    norm_file = inbox / "ibk_norm.csv"
+    norm_file.write_text(
+        "date,account_id,tx_type,amount,currency\n2026-12-01,ibk_pen,expense,-10.0,PEN\n",
+        encoding="utf-8",
+    )
+
+    collected = collect_csv_files(inbox)
+    assert collected == [norm_file]
+
+    personal_db = tmp_path / "personal.db"
+    bad_csv = tmp_path / "sin_account.csv"
+    bad_csv.write_text("Fecha,Descripcion,Monto\n2026-12-01,Compra,-10\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="account_id"):
+        ingest_csv_files([bad_csv], db_path=personal_db, policy_path=POLICY_YAML, dry_run=True)
+    assert not personal_db.exists()
