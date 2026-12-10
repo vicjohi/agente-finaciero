@@ -75,6 +75,7 @@ def check_gemini(journal_db: str | Path) -> tuple[bool, str]:
         reply = ask(
             "Responde únicamente: OK",
             light=True,
+            provider="gemini",
             purpose="ping",
             db_path=journal_db,
         )

@@ -542,3 +542,26 @@ def test_p3_liquidez_mes_parcial_y_cohort_sweep_notas(tmp_path: Path) -> None:
     assert ib01["max_drawdown"] < -0.05
     md = render_forward_markdown(rep)
     assert "estimación optimista" in md
+
+
+def test_ping_check_gemini_forces_gemini_provider_under_hybrid_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.jobs import ping as ping_mod
+
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-test-key")
+    captured: dict[str, Any] = {}
+
+    def _fake_ask(prompt: str, **kwargs: Any) -> str:
+        captured["prompt"] = prompt
+        captured.update(kwargs)
+        return "OK"
+
+    monkeypatch.setattr(ping_mod, "ask", _fake_ask)
+    ok, msg = ping_mod.check_gemini(tmp_path / "journal.db")
+    assert ok is True
+    assert "OK" in msg
+    assert captured["provider"] == "gemini"
+    assert captured["light"] is True
+    assert captured["purpose"] == "ping"
