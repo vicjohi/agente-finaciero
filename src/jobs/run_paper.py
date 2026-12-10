@@ -18,7 +18,6 @@ from src.broker.ibkr_client import (
 from src.broker.paper_executor import (
     PaperExecutionResult,
     execute_rebalance_plan,
-    prices_in_base,
 )
 from src.db.schema import (
     connect_sqlite,
@@ -32,9 +31,19 @@ from src.engine.decision_gate import (
     load_decision_thresholds,
     validate_market_data_quality,
 )
-from src.engine.optimizer import compute_rebalance_plan
+from src.engine.fx import (
+    FxStaleError,
+    FxUnavailableError,
+    get_usd_per_pen,
+    prices_in_base,
+)
+from src.engine.optimizer import compute_rebalance_plan, resolve_cost_config
 from src.engine.simulator import simulate_from_market_db
-from src.engine.validator import compute_effective_liquidity_base, load_policy
+from src.engine.validator import (
+    compute_effective_liquidity_base,
+    load_policy,
+    load_target_portfolio,
+)
 
 DEFAULT_POLICY_PATH = Path("config/politica.yaml")
 
@@ -123,9 +132,10 @@ def run_paper_cycle(
     market_db: str | Path | None = None,
     journal_db: str | Path | None = None,
     policy_path: str | Path | None = None,
+    objetivo_path: str | Path | None = None,
     contribution_base: float = 0.0,
     target_weights: dict[str, float] | None = None,
-    fee_pct: float = 0.001,
+    fee_pct: float | None = None,
     allow_sells: bool = True,
     dry_run: bool = True,
     broker_client: BrokerClient | None = None,
@@ -136,6 +146,8 @@ def run_paper_cycle(
     as_of: date | None = None,
     confirmed_hash: str | None = None,
     decision_config_path: str | Path | None = None,
+    allow_fractional: bool | None = None,
+    contracts_path: str | Path | None = None,
 ) -> PaperExecutionResult:
     """Lee personal.db y market.db en :ro, calcula rebalanceo y ejecuta en mode=paper."""
     load_dotenv()
@@ -173,7 +185,6 @@ def run_paper_cycle(
 
     positions_base: dict[str, float] = {}
     fallback_prices: dict[str, float] = {}
-    default_targets: dict[str, float] = {}
 
     for row in pos_rows:
         ticker = str(row["ticker"]).upper()
@@ -185,30 +196,53 @@ def run_paper_cycle(
             positions_base[ticker] = positions_base.get(ticker, 0.0) + float(
                 row["valor_mercado_base"] or 0.0
             )
-            w = float(row["peso_portafolio_invertido"] or 0.0)
-            if w > 0:
-                default_targets[ticker] = default_targets.get(ticker, 0.0) + w
 
-    resolved_targets = target_weights or default_targets or {"VWRA": 0.80, "AGGU": 0.20}
+    resolved_targets = target_weights or load_target_portfolio(objetivo_path, policy=policy)
     all_tickers = sorted(set(positions_base.keys()) | set(resolved_targets.keys()))
     effective_as_of = as_of or date.today()
     base_ccy = str(policy.get("moneda_base", "USD")).upper()
+
+    try:
+        thresholds = load_decision_thresholds(
+            decision_config_path or DEFAULT_DECISION_CONFIG_PATH
+        )
+    except FileNotFoundError:
+        thresholds = {
+            "max_antiguedad_dias": {"precios": 5, "fx": 5, "personal": 35},
+            "calidad_datos": {"max_salto_diario_pct": 0.35, "min_observaciones_metrica": 2},
+        }
+    fx_max_age = int((thresholds.get("max_antiguedad_dias") or {}).get("fx", 5))
 
     market_prices, ticker_currencies = _load_latest_market_prices(
         resolved_market, all_tickers, as_of=effective_as_of
     )
     raw_prices = {**fallback_prices, **market_prices}
-    fx_pen_usd, fx_snapshot_date = _load_latest_fx_pen_usd(
-        resolved_market, as_of=effective_as_of
-    )
-    if base_ccy == "PEN" and fx_pen_usd is not None and fx_pen_usd > 0:
-        prices_by_ticker = prices_in_base(
-            raw_prices,
-            fx_pen_usd,
-            base_currency=base_ccy,
-            ticker_currencies=ticker_currencies,
-        )
+    fx_pen_usd: float | None = None
+    fx_snapshot_date: str | None = None
+    fx_stale_errors: tuple[str, ...] = ()
+    prices_by_ticker: dict[str, float] | None
+
+    if base_ccy == "PEN":
+        try:
+            fx_pen_usd, fx_obs_date = get_usd_per_pen(
+                resolved_market, effective_as_of, max_age_days=fx_max_age
+            )
+            fx_snapshot_date = fx_obs_date.isoformat()
+            prices_by_ticker = prices_in_base(
+                raw_prices,
+                fx_pen_usd,
+                base_currency=base_ccy,
+                ticker_currencies=ticker_currencies,
+            )
+        except FxStaleError as exc:
+            fx_pen_usd = None
+            fx_snapshot_date = None
+            prices_by_ticker = None
+            fx_stale_errors = (str(exc),)
     else:
+        fx_pen_usd, fx_snapshot_date = _load_latest_fx_pen_usd(
+            resolved_market, as_of=effective_as_of
+        )
         prices_by_ticker = raw_prices
 
     if liq_row is not None:
@@ -235,19 +269,10 @@ def run_paper_cycle(
         liquidity_base=liq_base,
         monthly_expense_base=monthly_expense,
         fee_pct=fee_pct,
+        fx_pen_usd=fx_pen_usd,
         allow_sells=allow_sells,
         policy=policy,
     )
-
-    try:
-        thresholds = load_decision_thresholds(
-            decision_config_path or DEFAULT_DECISION_CONFIG_PATH
-        )
-    except FileNotFoundError:
-        thresholds = {
-            "max_antiguedad_dias": {"precios": 5, "fx": 5, "personal": 35},
-            "calidad_datos": {"max_salto_diario_pct": 0.35, "min_observaciones_metrica": 2},
-        }
 
     ref_ccys = {str(r["currency"]).upper() for r in fx_ref_rows}
     quality_info = validate_market_data_quality(
@@ -280,16 +305,21 @@ def run_paper_cycle(
     max_drift = max(drifts) if drifts else 0.0
     est_cost_pct = max((o.cost_pct for o in plan.orders), default=0.0)
 
+    all_quality_errors = tuple(dict.fromkeys([*quality_info["errors"], *fx_stale_errors]))
     simulation_done = False
     sim_summary: dict[str, Any] | None = None
-    if plan.orders and resolved_market.is_file() and not quality_info["errors"]:
+    if plan.orders and resolved_market.is_file() and not all_quality_errors:
         try:
+            cost_cfg = resolve_cost_config(policy)
             sim_res = simulate_from_market_db(
                 resolved_market,
                 target_weights=resolved_targets,
-                fees=fee_pct,
+                fees=float(fee_pct) if fee_pct is not None else cost_cfg["fee_pct"],
+                slippage=cost_cfg["slippage_pct"],
                 policy_path=policy_path or DEFAULT_POLICY_PATH,
                 rebalance_freq="M",
+                denominate="PEN" if base_ccy == "PEN" else "USD",
+                fx_spread_pct=cost_cfg["fx_spread_compra_pct"] if base_ccy == "PEN" else 0.0,
             )
             simulation_done = True
             sim_summary = {
@@ -320,7 +350,7 @@ def run_paper_cycle(
             validator_approved=bool(plan.validation.approved),
             simulation_done=simulation_done,
             projected_liquidity_months=projected_liq_months,
-            data_quality_errors=quality_info["errors"],
+            data_quality_errors=all_quality_errors,
         ),
         policy,
         thresholds,
@@ -350,6 +380,13 @@ def run_paper_cycle(
         require_gate=True,
         fx_snapshot_date=fx_snapshot_date,
         fx_pen_usd=fx_pen_usd,
+        allow_fractional=allow_fractional,
+        contracts_path=contracts_path,
+        raw_prices_usd={
+            t: px
+            for t, px in raw_prices.items()
+            if ticker_currencies.get(t, "USD") == "USD"
+        },
     )
 
 
@@ -374,12 +411,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Pesos objetivo separados por coma, ej. VWRA=0.66,AGGU=0.20,IUIT=0.045,DTLA=0.045,IGLN=0.05",
     )
-    parser.add_argument("--fee-pct", type=float, default=0.001)
+    parser.add_argument("--fee-pct", type=float, default=None)
     parser.add_argument("--no-sells", action="store_true")
     parser.add_argument("--personal-db", default=None)
     parser.add_argument("--market-db", default=None)
     parser.add_argument("--journal-db", default=None)
     parser.add_argument("--policy", default=str(DEFAULT_POLICY_PATH))
+    parser.add_argument("--objetivo", default=None, help="Ruta a config/objetivo.yaml.")
     parser.add_argument("--ibkr-host", default=None)
     parser.add_argument("--ibkr-port", type=int, default=None)
     parser.add_argument("--client-id", type=int, default=1)
@@ -413,6 +451,7 @@ def main(
             market_db=args.market_db,
             journal_db=args.journal_db,
             policy_path=args.policy,
+            objetivo_path=args.objetivo,
             contribution_base=args.contribution,
             target_weights=_parse_targets(args.targets),
             fee_pct=args.fee_pct,
@@ -426,7 +465,7 @@ def main(
             confirmed_hash=args.confirm_hash,
             decision_config_path=args.decision_config,
         )
-    except LiveTradingBlockedError as exc:
+    except (LiveTradingBlockedError, FxUnavailableError, FxStaleError) as exc:
         print(f"[run-paper] BLOQUEADO | {exc}")
         return 1
 

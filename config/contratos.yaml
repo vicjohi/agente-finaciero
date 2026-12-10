@@ -1,0 +1,97 @@
+# Especificación operativa de contratos IBKR y reglas de ejecución (Nivel 3).
+# Los ETFs UCITS de Londres (LSEETF) se negocian en acciones enteras y con orden límite acotada.
+schema_version: 1
+updated_at: "2026-12-09"
+
+defaults:
+  exchange: SMART
+  currency: USD
+  allow_fractional: false
+  lot_size: 1
+  limit_buffer_pct: 0.005
+
+contracts:
+  VWRA:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  IWDA:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  CSPX:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  EIMI:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  EXUS:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  AGGU:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  IBTA:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  IB01:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  DTLA:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  LQDA:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  IUIT:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005
+  IGLN:
+    exchange: SMART
+    primaryExchange: LSEETF
+    currency: USD
+    allow_fractional: false
+    lot_size: 1
+    limit_buffer_pct: 0.005

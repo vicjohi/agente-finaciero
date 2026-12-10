@@ -27,7 +27,12 @@ from src.db.rag import TextEmbedder, index_text_document
 from src.db.schema import connect_sqlite, resolve_market_db_path
 from src.db.timescale import load_analytics_frames_from_sqlite, load_sector_catalog
 from src.engine.crowd_metrics import is_finite_number, parse_iso_date
-from src.engine.optimizer import compute_portfolio_metrics, load_price_matrix
+from src.engine.fx import get_usd_per_pen
+from src.engine.optimizer import (
+    compute_portfolio_metrics,
+    load_price_matrix,
+    resolve_cost_config,
+)
 from src.engine.sector_heatmap import (
     EXOGENOUS_SERIES_SPECS,
     _apply_exogenous_transform,
@@ -193,39 +198,17 @@ def _get_prices_on_or_before(
     return result
 
 
-def _get_fx_pen_usd(market_db_path: Path, target_date: str) -> tuple[float, str]:
+def _get_fx_pen_usd(
+    market_db_path: Path,
+    target_date: str,
+    *,
+    max_age_days: int | None = 5,
+) -> tuple[float, str]:
     """Obtiene el tipo de cambio PEN -> USD en o antes de target_date desde market.db (:ro)."""
-    with connect_sqlite(market_db_path, read_only=True) as conn:
-        for order_clause, cmp_op in (("date <= ?", "DESC"), ("1=1", "ASC")):
-            row = conn.execute(
-                f"""
-                SELECT date, rate
-                FROM fx_rates
-                WHERE base_currency = 'PEN' AND quote_currency = 'USD' AND {order_clause}
-                ORDER BY date {cmp_op}
-                LIMIT 1
-                """,
-                (target_date,) if order_clause != "1=1" else (),
-            ).fetchone()
-            if row is not None and float(row["rate"]) > 0:
-                return float(row["rate"]), str(row["date"])[:10]
-
-            inv = conn.execute(
-                f"""
-                SELECT date, rate
-                FROM fx_rates
-                WHERE base_currency = 'USD' AND quote_currency = 'PEN' AND {order_clause}
-                ORDER BY date {cmp_op}
-                LIMIT 1
-                """,
-                (target_date,) if order_clause != "1=1" else (),
-            ).fetchone()
-            if inv is not None and float(inv["rate"]) > 0:
-                return 1.0 / float(inv["rate"]), str(inv["date"])[:10]
-
-    raise ValueError(
-        "No hay tipo de cambio PEN/USD en market.db (fx_rates). Ejecuta sync_market primero."
+    rate, obs_date = get_usd_per_pen(
+        market_db_path, target_date, max_age_days=max_age_days
     )
+    return rate, obs_date.isoformat()
 
 
 def _estimate_expected_stats(
@@ -264,7 +247,7 @@ def create_pen_simulation(
     journal_db: str | Path | None = None,
     policy_path: str | Path | None = None,
     target_weights: dict[str, float] | None = None,
-    fee_pct: float = 0.001,
+    fee_pct: float | None = None,
     fx_spread_pct: float = 0.0,
     thesis_text: str = "",
 ) -> SimulatedPortfolio:
@@ -278,10 +261,15 @@ def create_pen_simulation(
 
     resolved_policy_path = Path(policy_path or DEFAULT_POLICY_PATH)
     policy = load_policy(resolved_policy_path)
+    resolved_fee_pct = (
+        float(fee_pct)
+        if fee_pct is not None
+        else resolve_cost_config(policy)["fee_pct"]
+    )
     max_fee = float(policy.get("costo_operacion_max_pct", 0.005))
     include_fx = bool(policy.get("costo_operacion_incluye_fx", False))
-    effective_entry_cost = float(fee_pct) + (float(fx_spread_pct) if include_fx else 0.0)
-    if fee_pct < 0 or effective_entry_cost > max_fee + 1e-12:
+    effective_entry_cost = resolved_fee_pct + (float(fx_spread_pct) if include_fx else 0.0)
+    if resolved_fee_pct < 0 or effective_entry_cost > max_fee + 1e-12:
         raise ValueError(
             f"costo de entrada ({effective_entry_cost:.4%}) fuera del límite permitido en política ({max_fee:.4%})."
         )
@@ -312,7 +300,7 @@ def create_pen_simulation(
         w = weights[ticker]
         entry_px, px_date = entry_prices[ticker]
         gross_usd = capital_usd * w
-        fee_usd = gross_usd * fee_pct
+        fee_usd = gross_usd * resolved_fee_pct
         net_usd = gross_usd - fee_usd
         shares = net_usd / entry_px if entry_px > 0 else 0.0
         meta = etf_meta.get(ticker, {})
@@ -337,7 +325,7 @@ def create_pen_simulation(
     spread_note = f", spread FX {fx_spread_pct:.2%}" if fx_spread_pct > 0 else ""
     resolved_thesis = thesis_text.strip() or (
         f"Simulación inicial en PEN ({capital_pen:.2f} PEN @ {fx_rate:.4f} PEN/USD, "
-        f"FX {fx_date}) asignada según política vigente con comisión {fee_pct:.2%}{spread_note}."
+        f"FX {fx_date}) asignada según política vigente con comisión {resolved_fee_pct:.2%}{spread_note}."
     )
 
     sim_id = create_simulated_portfolio(
@@ -983,13 +971,14 @@ def run_strategy_tournament_from_db(
     step: int | None = None,
     expanding: bool = False,
     initial_cash: float = 10_000.0,
-    fees: float = 0.001,
-    slippage: float = 0.0005,
+    fees: float | None = None,
+    slippage: float | None = None,
     rebalance_freq: str = "M",
     momentum_lookback: int = 60,
     vol_threshold: float = 0.22,
     vix_threshold: float = 25.0,
     denominate: str = "USD",
+    fx_spread_pct: float | None = None,
 ) -> TournamentReport:
     """Lee precios y VIXCLS de market.db (:ro) y ejecuta el torneo walk-forward."""
     norm_denom = str(denominate or "USD").strip().upper()
@@ -1001,10 +990,24 @@ def run_strategy_tournament_from_db(
         raise FileNotFoundError(f"No existe market.db en '{resolved_market}'.")
 
     policy = load_policy(policy_path or DEFAULT_POLICY_PATH)
+    resolved_costs = resolve_cost_config(policy)
+    resolved_fees = float(fees) if fees is not None else resolved_costs["fee_pct"]
+    resolved_slip = (
+        float(slippage)
+        if slippage is not None
+        else float((policy.get("costos") or {}).get("slippage_pct", 0.0005))
+    )
+    resolved_fx_spread = 0.0
     prices = load_price_matrix(resolved_market, end_date=as_of)
     if norm_denom == "PEN":
         fx_series = _load_fx_pen_usd_series(resolved_market, end_date=as_of)
         prices = to_base_prices(prices, fx_series)
+        resolved_fx_spread = (
+            float(fx_spread_pct)
+            if fx_spread_pct is not None
+            else resolved_costs["fx_spread_compra_pct"]
+        )
+    effective_fees = resolved_fees + resolved_fx_spread
 
     vix_series: pd.Series | None = None
     with connect_sqlite(resolved_market, read_only=True) as conn:
@@ -1047,8 +1050,8 @@ def run_strategy_tournament_from_db(
         step=step,
         expanding=expanding,
         initial_cash=initial_cash,
-        fees=fees,
-        slippage=slippage,
+        fees=effective_fees,
+        slippage=resolved_slip,
         rebalance_freq=rebalance_freq,
         momentum_lookback=momentum_lookback,
         vol_threshold=vol_threshold,

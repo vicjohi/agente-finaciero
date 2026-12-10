@@ -7,3 +7,5 @@ max_antiguedad_dias:
 calidad_datos:
   max_salto_diario_pct: 0.35
   min_observaciones_metrica: 2
+  ventana_salto_dias: 120
+  excepciones_salto: []

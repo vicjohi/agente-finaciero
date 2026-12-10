@@ -15,7 +15,7 @@ import pandas as pd
 from src.db.journal import create_batch_sweep
 from src.db.schema import connect_sqlite, resolve_market_db_path
 from src.db.timescale import load_sector_catalog
-from src.engine.optimizer import project_core_satellite_weights
+from src.engine.optimizer import project_core_satellite_weights, resolve_cost_config
 from src.engine.simulator import (
     _compute_sortino_and_calmar,
     _resolve_benchmark_weights,
@@ -623,6 +623,7 @@ def _simulate_window_with_costs(
     fee_pct: float,
     min_fee_usd: float,
     slippage_pct: float,
+    whole_shares: bool = False,
 ) -> dict[str, float]:
     fx_start = float(fx_window[0])
     fx_end = float(fx_window[-1])
@@ -635,7 +636,13 @@ def _simulate_window_with_costs(
     allocs = cash_usd * weights_vec
     rate = fee_pct + slippage_pct
     init_fees = np.where(allocs > 0.0, np.minimum(allocs, np.maximum(allocs * rate, min_fee_usd)), 0.0)
-    shares = np.where(p0 > 0.0, np.maximum(0.0, allocs - init_fees) / p0, 0.0)
+    raw_shares = np.where(p0 > 0.0, np.maximum(0.0, allocs - init_fees) / p0, 0.0)
+    shares = np.floor(raw_shares) if whole_shares else raw_shares
+    residual_cash_usd = (
+        max(0.0, cash_usd - float(init_fees.sum()) - float((shares * p0).sum()))
+        if whole_shares
+        else 0.0
+    )
     total_cost_usd = fx_cost_usd + float(init_fees.sum())
 
     n_bars = sub_px.shape[0]
@@ -643,14 +650,14 @@ def _simulate_window_with_costs(
     reb_points = [idx for idx in rebalance_indices if 0 < idx < n_bars - 1]
 
     if not reb_points:
-        curve_usd[:] = sub_px @ shares
+        curve_usd[:] = (sub_px @ shares) + residual_cash_usd
     else:
         prev_i = 0
         for reb_i in reb_points:
-            curve_usd[prev_i : reb_i + 1] = sub_px[prev_i : reb_i + 1] @ shares
+            curve_usd[prev_i : reb_i + 1] = (sub_px[prev_i : reb_i + 1] @ shares) + residual_cash_usd
             p_reb = sub_px[reb_i]
             cur_vals = shares * p_reb
-            port_val = float(cur_vals.sum())
+            port_val = float(cur_vals.sum()) + residual_cash_usd
             if port_val > 1e-6:
                 targets = port_val * weights_vec
                 deltas = np.abs(targets - cur_vals)
@@ -662,10 +669,14 @@ def _simulate_window_with_costs(
                 fee_sum = min(port_val * 0.99, float(reb_fees.sum()))
                 total_cost_usd += fee_sum
                 net_val = max(0.0, port_val - fee_sum)
-                shares = np.where(p_reb > 0.0, (net_val * weights_vec) / p_reb, 0.0)
+                raw_reb_shares = np.where(p_reb > 0.0, (net_val * weights_vec) / p_reb, 0.0)
+                shares = np.floor(raw_reb_shares) if whole_shares else raw_reb_shares
+                residual_cash_usd = (
+                    max(0.0, net_val - float((shares * p_reb).sum())) if whole_shares else 0.0
+                )
             prev_i = reb_i + 1
         if prev_i < n_bars:
-            curve_usd[prev_i:] = sub_px[prev_i:] @ shares
+            curve_usd[prev_i:] = (sub_px[prev_i:] @ shares) + residual_cash_usd
 
     final_usd = float(curve_usd[-1])
     ret_usd = (final_usd / usd_gross) - 1.0 if usd_gross > 0 else 0.0
@@ -918,13 +929,14 @@ def run_batch_sweep(
     horizons: Sequence[int] = DEFAULT_HORIZONS,
     n_portfolios: int = 400,
     step_days: int = 63,
-    fx_spread_pct: float = 0.0035,
-    fee_pct: float = 0.001,
-    min_fee_usd: float = 1.0,
-    slippage_pct: float = 0.0005,
+    fx_spread_pct: float | None = None,
+    fee_pct: float | None = None,
+    min_fee_usd: float | None = None,
+    slippage_pct: float | None = None,
     seed: int = 42,
     journal_db: str | Path | None = None,
     persist: bool = True,
+    whole_shares: bool = False,
 ) -> BatchSweepReport:
     """Ejecuta el barrido estratificado sobre datos históricos reales (0 tokens LLM)."""
     if capital_pen <= 0:
@@ -933,6 +945,23 @@ def run_batch_sweep(
         raise ValueError("horizons no puede estar vacío.")
 
     cfg = policy if policy is not None else load_policy(policy_path or DEFAULT_POLICY_PATH)
+    resolved_costs = resolve_cost_config(cfg)
+    fx_spread_pct = (
+        float(fx_spread_pct)
+        if fx_spread_pct is not None
+        else float((cfg.get("fx") or {}).get("spread_compra_pct", 0.0035))
+    )
+    fee_pct = float(fee_pct) if fee_pct is not None else resolved_costs["fee_pct"]
+    min_fee_usd = (
+        float(min_fee_usd)
+        if min_fee_usd is not None
+        else float((cfg.get("costos") or {}).get("min_fee_usd", 1.0))
+    )
+    slippage_pct = (
+        float(slippage_pct)
+        if slippage_pct is not None
+        else float((cfg.get("costos") or {}).get("slippage_pct", 0.0005))
+    )
     r_path = Path(rubros_path or DEFAULT_RUBROS_PATH)
     catalog = (
         rubros_catalog
@@ -992,6 +1021,7 @@ def run_batch_sweep(
                         fee_pct=fee_pct,
                         min_fee_usd=min_fee_usd,
                         slippage_pct=slippage_pct,
+                        whole_shares=whole_shares,
                     )
                     bench_ret_pen_by_win[w_idx] = res_b["return_pen"]
 
@@ -1086,6 +1116,7 @@ def run_batch_sweep(
                     fee_pct=fee_pct,
                     min_fee_usd=min_fee_usd,
                     slippage_pct=slippage_pct,
+                    whole_shares=whole_shares,
                 )
                 win_metrics.append(m)
                 if w_idx in bench_ret_pen_by_win:
@@ -1166,6 +1197,10 @@ def run_batch_sweep(
 
     start_str = dates[0].strftime("%Y-%m-%d")
     end_str = dates[-1].strftime("%Y-%m-%d")
+    base_horizon = max(int(h) for h in horizons)
+    effective_independent_windows = max(
+        1, int((dates[-1] - dates[0]).days // max(1, base_horizon))
+    )
     cost_cfg = {
         "fx_spread_pct": float(fx_spread_pct),
         "fee_pct": float(fee_pct),
@@ -1173,6 +1208,7 @@ def run_batch_sweep(
         "slippage_pct": float(slippage_pct),
         "step_days": int(step_days),
         "seed": int(seed),
+        "whole_shares": bool(whole_shares),
     }
     summary, summary_md = distill_sweep_summary(
         all_results,
@@ -1184,6 +1220,13 @@ def run_batch_sweep(
         end_date=end_str,
         data_caveats=data_caveats or {},
         cost_config=cost_cfg,
+    )
+    summary["effective_independent_windows"] = effective_independent_windows
+    summary_md += (
+        f"\n\n> **Nota metodológica (P3):** Ventanas independientes efectivas estimadas "
+        f"(horizonte {base_horizon}d): `{effective_independent_windows}`. Los rankings de "
+        f"ventanas solapadas son exploratorios y los ETFs de EE. UU. del laboratorio tienen "
+        f"implicancias tributarias distintas a los UCITS.\n"
     )
 
     sweep_id: int | None = None
@@ -1225,13 +1268,14 @@ def run_batch_sweep_from_db(
     horizons: Sequence[int] = DEFAULT_HORIZONS,
     n_portfolios: int = 400,
     step_days: int = 63,
-    fx_spread_pct: float = 0.0035,
-    fee_pct: float = 0.001,
-    min_fee_usd: float = 1.0,
-    slippage_pct: float = 0.0005,
+    fx_spread_pct: float | None = None,
+    fee_pct: float | None = None,
+    min_fee_usd: float | None = None,
+    slippage_pct: float | None = None,
     seed: int = 42,
     journal_db: str | Path | None = None,
     persist: bool = True,
+    whole_shares: bool = False,
 ) -> BatchSweepReport:
     """Lee precios y FX PEN/USD de market.db (:ro) sin truncar y ejecuta el barrido."""
     prices, fx_series, vix_series, caveats = load_untruncated_price_and_fx(
@@ -1255,6 +1299,7 @@ def run_batch_sweep_from_db(
         seed=seed,
         journal_db=journal_db,
         persist=persist,
+        whole_shares=whole_shares,
     )
 
 

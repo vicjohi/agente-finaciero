@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -14,6 +15,7 @@ from src.db.schema import (
     resolve_market_db_path,
     resolve_personal_db_path,
 )
+from src.engine.fx import FxUnavailableError, get_usd_per_pen
 from src.engine.validator import DEFAULT_POLICY_PATH, load_policy
 from src.jobs.ingest_personal import upsert_fx_reference
 
@@ -56,6 +58,7 @@ def refresh_fx_reference(
     policy: dict[str, Any] | None = None,
     policy_path: str | Path | None = None,
     as_of: str | None = None,
+    max_age_days: int | None = None,
 ) -> dict[str, Any]:
     """Lee fx_rates de market.db (:ro) y actualiza fx_reference en personal.db."""
     load_dotenv()
@@ -67,16 +70,26 @@ def refresh_fx_reference(
     if not resolved_market.is_file():
         raise FileNotFoundError(f"No existe market.db en '{resolved_market}'.")
 
-    with connect_sqlite(resolved_market, read_only=True) as m_conn:
-        pen_usd = _latest_fx_pair(m_conn, "PEN", "USD", as_of=as_of)
-        eur_usd = _latest_fx_pair(m_conn, "EUR", "USD", as_of=as_of)
+    cutoff_ref = as_of or date.today().isoformat()
+    pen_usd: tuple[float, str] | None = None
+    if base_ccy == "PEN":
+        try:
+            pen_rate, pen_obs_dt = get_usd_per_pen(
+                resolved_market, cutoff_ref, max_age_days=max_age_days
+            )
+            pen_usd = (pen_rate, pen_obs_dt.isoformat())
+        except FxUnavailableError as exc:
+            raise ValueError(str(exc)) from exc
+        with connect_sqlite(resolved_market, read_only=True) as m_conn:
+            eur_usd = _latest_fx_pair(m_conn, "EUR", "USD", as_of=as_of)
+    else:
+        with connect_sqlite(resolved_market, read_only=True) as m_conn:
+            pen_usd = _latest_fx_pair(m_conn, "PEN", "USD", as_of=as_of)
+            eur_usd = _latest_fx_pair(m_conn, "EUR", "USD", as_of=as_of)
 
     rates_to_upsert: list[dict[str, Any]] = []
     if base_ccy == "PEN":
-        if pen_usd is None:
-            raise ValueError(
-                "No existe tipo de cambio PEN/USD válido en market.db para refrescar fx_reference."
-            )
+        assert pen_usd is not None
         pen_per_usd_rate, pen_dt = pen_usd
         usd_to_pen = 1.0 / pen_per_usd_rate
         rates_to_upsert.append(

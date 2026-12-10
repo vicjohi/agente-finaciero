@@ -285,9 +285,10 @@ fx:
     base_currency: PEN
     quote_currency: USD
     sources:
-      # BCRP TC Interbancario diario (PEN por 1 USD -> invertido a USD por 1 PEN)
+      # BCRP TC Interbancario Venta diario (S/ por 1 USD -> invertido a USD por 1 PEN)
+      # PD04638PD = Venta (costo al comprar USD desde PEN); PD04637PD = Compra
       - provider: bcrp
-        series: PD04637PD
+        series: PD04638PD
         invert: true
       - provider: yfinance
         symbol: PENUSD=X

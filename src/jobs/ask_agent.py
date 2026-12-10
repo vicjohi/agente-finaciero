@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lancedb-path", default=None, help="Ruta a LanceDB.")
     parser.add_argument("--policy", default=None, help="Ruta a config/politica.yaml.")
     parser.add_argument("--policy-md", default=None, help="Ruta a config/politica_inversion.md.")
+    parser.add_argument("--objetivo", default=None, help="Ruta a config/objetivo.yaml.")
     parser.add_argument(
         "--no-journal",
         action="store_true",
@@ -55,6 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lancedb_path=args.lancedb_path,
         policy_path=args.policy,
         policy_md_path=args.policy_md,
+        objetivo_path=args.objetivo,
         contribution_base=args.contribution,
         top_k=args.top_k,
         light=args.light,

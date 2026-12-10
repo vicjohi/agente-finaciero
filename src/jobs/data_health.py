@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Sequence
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import yaml
 
+from src.db.journal import log_data_health_event
 from src.db.schema import connect_sqlite, resolve_market_db_path
 from src.engine.validator import DEFAULT_POLICY_PATH, load_policy
 
 DEFAULT_DECISION_PATH = Path("config/decision.yaml")
+DEFAULT_RUBROS_PATH = Path("config/rubros.yaml")
+DEFAULT_TIMEZONE = "America/Lima"
 
 
 def _load_decision_thresholds(decision_path: str | Path | None = None) -> dict[str, int]:
@@ -46,6 +50,9 @@ def check_data_health(
     market_db: str | Path | None = None,
     decision_path: str | Path | None = None,
     policy_path: str | Path | None = None,
+    rubros_path: str | Path | None = None,
+    journal_db: str | Path | None = None,
+    include_research: bool = False,
     as_of: str | None = None,
     tickers: list[str] | None = None,
     fx_pairs: list[tuple[str, str]] | None = None,
@@ -57,14 +64,30 @@ def check_data_health(
 
     thresholds = _load_decision_thresholds(decision_path)
     policy = load_policy(policy_path or DEFAULT_POLICY_PATH)
-    ref_date = date.fromisoformat(str(as_of)[:10]) if as_of else date.today()
+    ref_date = (
+        date.fromisoformat(str(as_of)[:10])
+        if as_of
+        else datetime.now(ZoneInfo(DEFAULT_TIMEZONE)).date()
+    )
     ref_iso = ref_date.isoformat()
 
-    req_tickers = (
-        [str(t).strip().upper() for t in tickers if str(t).strip()]
-        if tickers is not None
-        else [str(etf["ticker"]).upper() for etf in policy.get("universo_etfs", [])]
-    )
+    if tickers is not None:
+        req_tickers = [str(t).strip().upper() for t in tickers if str(t).strip()]
+    else:
+        base_tickers = [str(etf["ticker"]).upper() for etf in policy.get("universo_etfs", [])]
+        seen = set(base_tickers)
+        req_tickers = list(base_tickers)
+        if include_research:
+            r_path = Path(rubros_path or DEFAULT_RUBROS_PATH)
+            if r_path.is_file():
+                cat = yaml.safe_load(r_path.read_text(encoding="utf-8")) or {}
+                for meta in (cat.get("rubros") or {}).values():
+                    if isinstance(meta, dict):
+                        for raw_t in meta.get("etfs_investigacion") or []:
+                            tu = str(raw_t).strip().upper()
+                            if tu and tu not in seen:
+                                seen.add(tu)
+                                req_tickers.append(tu)
 
     if fx_pairs is not None:
         req_fx = [(b.upper(), q.upper()) for b, q in fx_pairs]
@@ -152,7 +175,7 @@ def check_data_health(
                 }
             )
 
-    return {
+    report = {
         "healthy": len(stale_or_missing) == 0,
         "as_of": ref_iso,
         "thresholds": thresholds,
@@ -160,6 +183,20 @@ def check_data_health(
         "fx": fx_reports,
         "stale_or_missing": stale_or_missing,
     }
+    if journal_db is not None:
+        log_data_health_event(
+            journal_db,
+            source_job="data_health",
+            status="OK" if report["healthy"] else "UNHEALTHY",
+            ticker="",
+            details={
+                "as_of": ref_iso,
+                "tickers_checked": len(ticker_reports),
+                "fx_checked": len(fx_reports),
+                "stale_or_missing": stale_or_missing,
+            },
+        )
+    return report
 
 
 def render_data_health_table(report: dict[str, Any]) -> str:
@@ -215,6 +252,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_POLICY_PATH),
         help="Ruta a config/politica.yaml.",
     )
+    parser.add_argument(
+        "--rubros",
+        default=str(DEFAULT_RUBROS_PATH),
+        help="Ruta a config/rubros.yaml.",
+    )
+    parser.add_argument(
+        "--include-research",
+        action="store_true",
+        help="Incluye también los ETFs de investigación de config/rubros.yaml.",
+    )
+    parser.add_argument(
+        "--journal-db",
+        default=None,
+        help="Ruta opcional a journal.db para persistir el resultado en data_health_log.",
+    )
     parser.add_argument("--as-of", default=None, help="Fecha de referencia YYYY-MM-DD.")
     parser.add_argument(
         "--format",
@@ -232,6 +284,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         market_db=args.market_db,
         decision_path=args.decision,
         policy_path=args.policy,
+        rubros_path=args.rubros,
+        journal_db=args.journal_db,
+        include_research=args.include_research,
         as_of=args.as_of,
     )
     if args.format == "json":

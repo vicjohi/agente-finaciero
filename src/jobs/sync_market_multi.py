@@ -19,6 +19,7 @@ from src.data.providers import (
     fetch_yfinance_prices,
     load_markets_config,
 )
+from src.db.journal import log_data_health_event
 from src.db.schema import init_market_db
 from src.jobs.sync_market import (
     DEFAULT_POLICY_PATH,
@@ -104,6 +105,7 @@ def sync_market_multi(
     db_path: str | Path | None = None,
     mercados_path: str | Path | None = None,
     policy_path: str | Path | None = None,
+    journal_db: str | Path | None = None,
     tickers: list[str] | None = None,
     fx_pairs: list[tuple[str, str]] | None = None,
     period: str = "1mo",
@@ -202,6 +204,30 @@ def sync_market_multi(
     p_stats = upsert_prices(resolved_db, all_price_rows)
     fx_stats = upsert_fx_rates(resolved_db, all_fx_rows)
 
+    if journal_db is not None:
+        for div_ticker in divergent_skipped:
+            log_data_health_event(
+                journal_db,
+                source_job="sync_market_multi",
+                status="DIVERGENCE_SKIPPED",
+                ticker=div_ticker,
+                details={"warnings": [w for w in warnings if w.startswith(f"{div_ticker}:") or w.startswith(f"FX {div_ticker}:")]},
+            )
+        log_data_health_event(
+            journal_db,
+            source_job="sync_market_multi",
+            status="WARN" if warnings else "OK",
+            ticker="",
+            details={
+                "prices_inserted": p_stats["inserted"],
+                "prices_updated": p_stats["updated"],
+                "fx_inserted": fx_stats["inserted"],
+                "fx_updated": fx_stats["updated"],
+                "divergent_skipped": divergent_skipped,
+                "warnings": warnings,
+            },
+        )
+
     return {
         "etfs_synced": etf_count,
         "prices_inserted": p_stats["inserted"],
@@ -229,6 +255,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_POLICY_PATH),
         help="Ruta a config/politica.yaml.",
     )
+    parser.add_argument(
+        "--journal-db",
+        default=None,
+        help="Ruta opcional a journal.db para registrar eventos en data_health_log.",
+    )
     parser.add_argument("--period", default="1mo", help="Ventana histórica (5d, 1mo, 1y, max).")
     parser.add_argument(
         "--tickers",
@@ -255,6 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         db_path=args.db,
         mercados_path=args.mercados,
         policy_path=args.policy,
+        journal_db=args.journal_db,
         tickers=tickers,
         period=args.period,
         cross_validate=not args.no_cross_validate,

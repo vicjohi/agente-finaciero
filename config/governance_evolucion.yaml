@@ -42,7 +42,9 @@ niveles:
       ejecución en bróker o reglas maestras del proyecto. Prohibido editar sin confirmación
       explícita del usuario.
     artefactos:
-      - config/politica.yaml (pesos núcleo/satélite, ter_max, liquidez_meses_gasto, universo ejecutable)
+      - config/politica.yaml (pesos núcleo/satélite, ter_max, liquidez_meses_gasto, universo ejecutable, costos)
+      - config/objetivo.yaml (pesos objetivo explícitos de la cartera)
+      - config/contratos.yaml (especificación de contratos IBKR, lotaje y orden límite)
       - config/politica_inversion.md
       - config/decision.yaml
       - config/governance_evolucion.yaml

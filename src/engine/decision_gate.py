@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -110,6 +110,15 @@ def validate_market_data_quality(
     quality_cfg = cfg.get("calidad_datos") or {}
     max_jump = float(quality_cfg.get("max_salto_diario_pct", 0.35))
     min_obs = int(quality_cfg.get("min_observaciones_metrica", 2))
+    jump_window_days = int(quality_cfg.get("ventana_salto_dias", 120))
+    raw_exceptions = quality_cfg.get("excepciones_salto") or []
+    jump_exceptions: set[tuple[str, str]] = set()
+    for item in raw_exceptions:
+        if isinstance(item, dict):
+            key_name = str(item.get("ticker") or item.get("pair") or "").strip().upper()
+            exc_dt = str(item.get("date") or "").strip()[:10]
+            if key_name and exc_dt:
+                jump_exceptions.add((key_name, exc_dt))
 
     price_dates: dict[str, date | None] = {t: None for t in norm_tickers}
     errors: list[str] = []
@@ -146,7 +155,7 @@ def validate_market_data_quality(
                 errors.append(f"precio {ticker}: sin registros disponibles")
                 continue
 
-            valid_series: list[float] = []
+            valid_series: list[tuple[date | None, float]] = []
             latest_dt: date | None = None
             for row in rows:
                 row_dt = _parse_iso_date(row["date"])
@@ -167,15 +176,25 @@ def validate_market_data_quality(
                     errors.append(f"precio {ticker}: moneda desconocida en {row['date']}")
                 else:
                     seen_currencies.add(ccy)
+                valid_series.append((row_dt, px))
 
-                if valid_series:
-                    prev_px = valid_series[-1]
-                    daily_ret = abs((px / prev_px) - 1.0)
-                    if daily_ret > max_jump:
+            ref_dt = as_of or latest_dt
+            window_start = (
+                (ref_dt - timedelta(days=jump_window_days))
+                if (ref_dt is not None and jump_window_days > 0)
+                else None
+            )
+            for idx in range(1, len(valid_series)):
+                prev_px = valid_series[idx - 1][1]
+                cur_dt, cur_px = valid_series[idx]
+                daily_ret = abs((cur_px / prev_px) - 1.0)
+                if daily_ret > max_jump:
+                    in_window = window_start is None or cur_dt is None or cur_dt >= window_start
+                    cur_iso = cur_dt.isoformat() if cur_dt is not None else ""
+                    if in_window and (ticker, cur_iso) not in jump_exceptions:
                         errors.append(
-                            f"precio {ticker}: salto diario anómalo ({daily_ret:.1%}) en {row['date']}"
+                            f"precio {ticker}: salto diario anómalo ({daily_ret:.1%}) en {cur_iso}"
                         )
-                valid_series.append(px)
 
             price_dates[ticker] = latest_dt
             if len(valid_series) < min_obs:
@@ -222,16 +241,25 @@ def validate_market_data_quality(
         candidate_pairs = [p for p in ((ccy, base_ccy), (base_ccy, ccy)) if p in pair_max_dates]
         if candidate_pairs:
             best_pair = max(candidate_pairs, key=lambda p: pair_max_dates[p])
+            pair_label = f"{best_pair[0]}/{best_pair[1]}"
             required_pair_dates.append(pair_max_dates[best_pair])
             series = pair_rates.get(best_pair, [])
+            fx_ref_dt = as_of or pair_max_dates[best_pair]
+            fx_win_start = (
+                (fx_ref_dt - timedelta(days=jump_window_days))
+                if (fx_ref_dt is not None and jump_window_days > 0)
+                else None
+            )
             for idx in range(1, len(series)):
                 prev_r = series[idx - 1][1]
                 cur_dt, cur_r = series[idx]
                 fx_jump = abs((cur_r / prev_r) - 1.0)
                 if fx_jump > max_jump:
-                    errors.append(
-                        f"tipo de cambio {best_pair[0]}/{best_pair[1]}: salto diario anómalo ({fx_jump:.1%}) en {cur_dt.isoformat()}"
-                    )
+                    in_window = fx_win_start is None or cur_dt >= fx_win_start
+                    if in_window and (pair_label, cur_dt.isoformat()) not in jump_exceptions:
+                        errors.append(
+                            f"tipo de cambio {pair_label}: salto diario anómalo ({fx_jump:.1%}) en {cur_dt.isoformat()}"
+                        )
         elif ccy not in ref_currencies:
             errors.append(f"tipo de cambio {ccy}/{base_ccy}: no disponible")
 
@@ -299,6 +327,21 @@ def evaluate(
     if float(data.contribution) == 0.0 and float(data.max_drift) <= float(policy["banda_rebalanceo"]):
         return DecisionResult(NO_ACTUAR, ("dentro de banda y sin aporte nuevo",))
 
+    if float(data.contribution) > 0.0 and float(data.max_drift) <= float(policy["banda_rebalanceo"]):
+        min_pen = float(policy.get("aporte_minimo_pen") or 0.0)
+        if str(policy.get("moneda_base", "")).strip().upper() == "PEN" and min_pen > 0 and float(data.contribution) < min_pen:
+            return DecisionResult(
+                NO_ACTUAR,
+                (
+                    f"aporte ({data.contribution:.2f} PEN) bajo aporte_minimo_pen ({min_pen:.0f} PEN): acumular antes de operar",
+                ),
+            )
+        if float(data.estimated_cost_pct) > float(policy["costo_operacion_max_pct"]):
+            return DecisionResult(
+                NO_ACTUAR,
+                ("costo estimado con mínimo supera el tope: acumular mayor monto o concentrar en 1 ETF",),
+            )
+
     failures: list[str] = []
     if data.validator_approved is not True:
         failures.append("validator.py no aprobó")
@@ -315,6 +358,8 @@ def evaluate(
 def canonical_orders_for_hash(
     orders: Sequence[Any],
     prices_by_ticker: dict[str, float] | None = None,
+    *,
+    allow_fractional: bool | dict[str, bool] = True,
 ) -> list[dict[str, Any]]:
     """Convierte órdenes de rebalanceo en lista canónica determinista para hashing."""
     canonical: list[dict[str, Any]] = []
@@ -325,17 +370,33 @@ def canonical_orders_for_hash(
             action = str(order.get("action") or order.get("side") or "").strip().upper()
             amount_base = round(float(order.get("amount_base", 0.0)), 4)
             qty = order.get("quantity")
+            is_frac = (
+                bool(allow_fractional.get(ticker, True))
+                if isinstance(allow_fractional, dict)
+                else bool(allow_fractional)
+            )
             if qty is None:
                 px = px_map.get(ticker, 0.0)
-                qty = round(amount_base / px, 4) if px > 0 else 0.0
+                if px > 0:
+                    qty = round(amount_base / px, 4) if is_frac else float(math.floor(amount_base / px))
+                else:
+                    qty = 0.0
             else:
-                qty = round(float(qty), 4)
+                qty = round(float(qty), 4) if is_frac else float(math.floor(float(qty)))
         else:
             ticker = str(getattr(order, "ticker", "")).strip().upper()
             action = str(getattr(order, "action", "")).strip().upper()
             amount_base = round(float(getattr(order, "amount_base", 0.0)), 4)
+            is_frac = (
+                bool(allow_fractional.get(ticker, True))
+                if isinstance(allow_fractional, dict)
+                else bool(allow_fractional)
+            )
             px = px_map.get(ticker, 0.0)
-            qty = round(amount_base / px, 4) if px > 0 else 0.0
+            if px > 0:
+                qty = round(amount_base / px, 4) if is_frac else float(math.floor(amount_base / px))
+            else:
+                qty = 0.0
         canonical.append(
             {
                 "ticker": ticker,

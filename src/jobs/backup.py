@@ -62,6 +62,27 @@ def _resolve_recipient(recipient: str | None) -> tuple[str, Any]:
     return raw_key, recipient_obj
 
 
+DEFAULT_RETENTION_KEEP = 14
+
+
+def prune_old_backups(output_dir: str | Path, *, keep: int = DEFAULT_RETENTION_KEEP) -> list[Path]:
+    """Elimina respaldos .tar.gz.age antiguos conservando los `keep` más recientes."""
+    if keep <= 0:
+        return []
+    out_dir = Path(output_dir)
+    if not out_dir.is_dir():
+        return []
+    files = sorted(out_dir.glob("fin_agent_*.tar.gz.age"), key=lambda p: p.name)
+    if len(files) <= keep:
+        return []
+    to_remove = files[: len(files) - keep]
+    removed: list[Path] = []
+    for path in to_remove:
+        path.unlink(missing_ok=True)
+        removed.append(path)
+    return removed
+
+
 def create_encrypted_backup(
     *,
     recipient: str | None = None,
@@ -71,6 +92,7 @@ def create_encrypted_backup(
     market_db: str | Path | None = None,
     lancedb_path: str | Path | None = None,
     timestamp: datetime | None = None,
+    keep: int | None = None,
 ) -> dict[str, Any]:
     """Respalda las bases existentes y LanceDB en .tar.gz y las cifra con age hacia /backups."""
     load_dotenv()
@@ -134,11 +156,56 @@ def create_encrypted_backup(
     encrypted_bytes = encrypt(tar_buffer.getvalue(), [recipient_obj])
     out_file.write_bytes(encrypted_bytes)
 
+    pruned: list[str] = []
+    if keep is not None and keep > 0:
+        pruned = [str(p) for p in prune_old_backups(out_dir, keep=keep)]
+
     return {
         "output_file": str(out_file),
         "databases": sorted(existing.keys()),
         "lancedb_files": len(lance_files),
         "encrypted_bytes": len(encrypted_bytes),
+        "pruned_files": pruned,
+    }
+
+
+def verify_backup_restore(
+    encrypted_path: str | Path,
+    *,
+    private_key: str,
+) -> dict[str, Any]:
+    """Descifra en un directorio temporal y verifica manifest, integridad SQLite y journal_mode."""
+    with tempfile.TemporaryDirectory(prefix="fin_agent_verify_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        extracted = decrypt_backup_to_dir(
+            encrypted_path, private_key=private_key, dest_dir=tmp_path
+        )
+        manifest_path = tmp_path / "manifest.json"
+        if not manifest_path.is_file():
+            raise ValueError("El respaldo no contiene manifest.json.")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        db_checks: dict[str, dict[str, str]] = {}
+        for db_name in manifest.get("databases", []):
+            db_file = tmp_path / db_name
+            if not db_file.is_file():
+                raise FileNotFoundError(f"Falta base de datos '{db_name}' declarada en manifest.json.")
+            conn = sqlite3.connect(str(db_file))
+            try:
+                integrity = str(conn.execute("PRAGMA integrity_check;").fetchone()[0]).lower()
+                mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+            finally:
+                conn.close()
+            if integrity != "ok":
+                raise RuntimeError(f"Integridad fallida en '{db_name}': {integrity}")
+            if mode != "delete":
+                raise RuntimeError(f"journal_mode inválido en '{db_name}': {mode}")
+            db_checks[db_name] = {"integrity": integrity, "journal_mode": mode}
+
+    return {
+        "ok": True,
+        "extracted_count": len(extracted),
+        "databases": db_checks,
+        "lancedb_files": int(manifest.get("lancedb_files", 0)),
     }
 
 
@@ -203,6 +270,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--journal-db", default=None)
     parser.add_argument("--market-db", default=None)
     parser.add_argument("--lancedb-path", default=None)
+    parser.add_argument(
+        "--keep",
+        type=int,
+        default=DEFAULT_RETENTION_KEEP,
+        help="Número de respaldos recientes a conservar (0 desactiva la poda).",
+    )
+    parser.add_argument(
+        "--verify-restore",
+        default=None,
+        help="Ruta a un .tar.gz.age para verificar descifrado e integridad SQLite (usa AGE_SECRET_KEY).",
+    )
     return parser
 
 
@@ -217,6 +295,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"AGE_SECRET_KEY={private_key}")
         return 0
 
+    if args.verify_restore:
+        secret_key = os.getenv("AGE_SECRET_KEY", "").strip()
+        if not secret_key:
+            raise ValueError("AGE_SECRET_KEY es obligatoria para --verify-restore.")
+        res = verify_backup_restore(args.verify_restore, private_key=secret_key)
+        print(
+            f"[backup-verify] OK | dbs={','.join(sorted(res['databases'].keys()))} "
+            f"lancedb_files={res['lancedb_files']}"
+        )
+        return 0
+
     stats = create_encrypted_backup(
         recipient=args.recipient,
         output_dir=args.output_dir,
@@ -224,6 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         journal_db=args.journal_db,
         market_db=args.market_db,
         lancedb_path=args.lancedb_path,
+        keep=args.keep,
     )
     print(
         "[backup] OK | "

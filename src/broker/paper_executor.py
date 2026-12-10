@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from src.broker.ibkr_client import (
     BrokerOrderRequest,
     IBKRGatewayClient,
     assert_paper_trading_mode,
+    load_contracts_config,
 )
 from src.db.journal import (
     log_decision,
@@ -25,6 +27,7 @@ from src.engine.decision_gate import (
     canonical_orders_for_hash,
     proposal_hash as compute_proposal_hash,
 )
+from src.engine.fx import prices_in_base
 from src.engine.optimizer import RebalanceOrder, RebalancePlan
 from src.engine.validator import (
     PolicyAlert,
@@ -51,54 +54,51 @@ class PaperExecutionResult:
     decision_status: str = ""
     proposal_hash: str = ""
     simulation_summary: dict[str, Any] | None = None
+    residual_cash_base: float = 0.0
 
 
-def prices_in_base(
+def _resolve_fractional_map(
+    orders: list[RebalanceOrder],
+    contracts: dict[str, dict[str, Any]],
+    allow_fractional: bool | None,
+) -> dict[str, bool]:
+    if allow_fractional is not None:
+        return {o.ticker.upper(): bool(allow_fractional) for o in orders}
+    return {
+        o.ticker.upper(): bool(contracts.get(o.ticker.upper(), {}).get("allow_fractional", False))
+        for o in orders
+    }
+
+
+def _compute_order_quantity_and_residual(
+    order: RebalanceOrder,
     prices_by_ticker: dict[str, float] | None,
-    fx_pen_usd: float | None,
     *,
-    base_currency: str = "PEN",
-    ticker_currencies: dict[str, str] | None = None,
-) -> dict[str, float]:
-    """Convierte precios de activos (ej. USD) a moneda_base (ej. PEN = px_usd / fx_pen_usd)."""
+    allow_fractional: bool = False,
+) -> tuple[float, float]:
     if not prices_by_ticker:
-        return {}
-    base = str(base_currency or "PEN").strip().upper()
-    ccy_map = {str(k).upper(): str(v).strip().upper() for k, v in (ticker_currencies or {}).items()}
-    converted: dict[str, float] = {}
-    for raw_ticker, raw_px in prices_by_ticker.items():
-        ticker = str(raw_ticker).strip().upper()
-        px = float(raw_px)
-        ccy = ccy_map.get(ticker, "USD")
-        if ccy == base:
-            converted[ticker] = px
-        elif base == "PEN" and ccy == "USD":
-            if fx_pen_usd is None or float(fx_pen_usd) <= 0:
-                raise ValueError(
-                    f"Se requiere fx_pen_usd > 0 para convertir {ticker} ({ccy}) a {base}."
-                )
-            converted[ticker] = round(px / float(fx_pen_usd), 6)
-        elif base == "USD" and ccy == "PEN":
-            if fx_pen_usd is None or float(fx_pen_usd) <= 0:
-                raise ValueError(
-                    f"Se requiere fx_pen_usd > 0 para convertir {ticker} ({ccy}) a {base}."
-                )
-            converted[ticker] = round(px * float(fx_pen_usd), 6)
-        else:
-            converted[ticker] = px
-    return converted
+        return 0.0, round(float(order.amount_base), 4)
+    px = float(prices_by_ticker.get(order.ticker.upper(), 0.0))
+    if px <= 0:
+        return 0.0, round(float(order.amount_base), 4)
+    amt = float(order.amount_base)
+    if allow_fractional:
+        return round(amt / px, 4), 0.0
+    qty = float(math.floor(amt / px))
+    residual = round(max(0.0, amt - (qty * px)), 4)
+    return qty, residual
 
 
 def _compute_order_quantity(
     order: RebalanceOrder,
     prices_by_ticker: dict[str, float] | None,
+    *,
+    allow_fractional: bool = False,
 ) -> float:
-    if not prices_by_ticker:
-        return 0.0
-    px = float(prices_by_ticker.get(order.ticker.upper(), 0.0))
-    if px <= 0:
-        return 0.0
-    return round(float(order.amount_base) / px, 4)
+    qty, _ = _compute_order_quantity_and_residual(
+        order, prices_by_ticker, allow_fractional=allow_fractional
+    )
+    return qty
 
 
 def _revalidate_plan(
@@ -158,16 +158,42 @@ def execute_rebalance_plan(
     require_gate: bool = True,
     fx_snapshot_date: str | None = None,
     fx_pen_usd: float | None = None,
+    allow_fractional: bool | None = None,
+    contracts_path: str | Path | None = None,
+    raw_prices_usd: dict[str, float] | None = None,
 ) -> PaperExecutionResult:
     """Valida, registra en journal.db y ejecuta (si no es dry_run) órdenes en mode=paper."""
     # 1. Bloqueo inmediato si no es TRADING_MODE=paper o si se intenta puerto live.
     resolved_mode = assert_paper_trading_mode(trading_mode=trading_mode, port=port)
 
-    canonical_orders = canonical_orders_for_hash(plan.orders, prices_by_ticker)
-    plan_hash = compute_proposal_hash(canonical_orders) if canonical_orders else ""
+    contracts = load_contracts_config(contracts_path)
+    frac_map = _resolve_fractional_map(plan.orders, contracts, allow_fractional)
+    canonical_orders = canonical_orders_for_hash(
+        plan.orders,
+        prices_by_ticker,
+        allow_fractional=frac_map,
+    )
+    plan_hash = (
+        compute_proposal_hash(canonical_orders)
+        if (canonical_orders and prices_by_ticker)
+        else ""
+    )
     gate_status = decision_result.status if decision_result is not None else ""
     cfg = policy if policy is not None else load_policy(policy_path)
     base_ccy = str(cfg.get("moneda_base", "USD")).strip().upper()
+    usd_map = {str(k).upper(): float(v) for k, v in (raw_prices_usd or {}).items()}
+
+    total_residual_base = 0.0
+    qty_and_res_by_ticker: dict[tuple[str, str], tuple[float, float]] = {}
+    for order in plan.orders:
+        q_val, r_val = _compute_order_quantity_and_residual(
+            order,
+            prices_by_ticker,
+            allow_fractional=frac_map.get(order.ticker.upper(), False),
+        )
+        qty_and_res_by_ticker[(order.ticker.upper(), order.action.upper())] = (q_val, r_val)
+        total_residual_base += r_val
+    total_residual_base = round(total_residual_base, 4)
 
     def _order_usd(order: RebalanceOrder) -> float | None:
         if fx_pen_usd is not None and float(fx_pen_usd) > 0 and base_ccy == "PEN":
@@ -207,7 +233,7 @@ def execute_rebalance_plan(
         log_validator_alerts(journal_db, validation.alerts, decision_id=decision_id)
 
         for order in plan.orders:
-            qty = _compute_order_quantity(order, prices_by_ticker)
+            qty, _ = qty_and_res_by_ticker[(order.ticker.upper(), order.action.upper())]
             oid = log_paper_order(
                 journal_db,
                 mode=resolved_mode,
@@ -240,6 +266,7 @@ def execute_rebalance_plan(
             decision_status=gate_status or BLOQUEADO,
             proposal_hash=plan_hash,
             simulation_summary=simulation_summary,
+            residual_cash_base=total_residual_base,
         )
 
     # 3. Sin órdenes necesarias.
@@ -274,6 +301,41 @@ def execute_rebalance_plan(
 
     # 4. Modo dry-run por defecto: registra órdenes propuestas sin enviarlas al bróker.
     if dry_run:
+        if decision_result is not None and decision_result.status == BLOQUEADO and not prices_by_ticker:
+            gate_reasons = "; ".join(decision_result.reasons) or "datos insuficientes"
+            reason = f"Propuesta bloqueada por decision_gate ({BLOQUEADO}): {gate_reasons}."
+            decision_id = log_decision(
+                journal_db,
+                action="REBALANCE_PAPER",
+                ticker=",".join(o.ticker for o in plan.orders),
+                rationale=reason,
+                status="blocked_gate",
+                metrics={
+                    "dry_run": True,
+                    "mode": resolved_mode,
+                    "orders_count": len(plan.orders),
+                    "decision_status": BLOQUEADO,
+                    "proposal_hash": "",
+                    "simulation_summary": simulation_summary or {},
+                    **fx_meta,
+                },
+            )
+            return PaperExecutionResult(
+                approved=False,
+                executed=False,
+                blocked=True,
+                dry_run=True,
+                trading_mode=resolved_mode,
+                reason=reason,
+                decision_id=decision_id,
+                validation=validation,
+                submitted_orders=[],
+                recorded_order_ids=[],
+                decision_status=BLOQUEADO,
+                proposal_hash="",
+                simulation_summary=simulation_summary,
+            )
+
         decision_id = log_decision(
             journal_db,
             action="REBALANCE_PAPER",
@@ -285,6 +347,7 @@ def execute_rebalance_plan(
                 "mode": resolved_mode,
                 "orders_count": len(plan.orders),
                 "total_estimated_cost_base": plan.total_estimated_cost_base,
+                "residual_cash_base": total_residual_base,
                 "decision_status": gate_status,
                 "proposal_hash": plan_hash,
                 "simulation_summary": simulation_summary or {},
@@ -292,7 +355,7 @@ def execute_rebalance_plan(
             },
         )
         for order in plan.orders:
-            qty = _compute_order_quantity(order, prices_by_ticker)
+            qty, _ = qty_and_res_by_ticker[(order.ticker.upper(), order.action.upper())]
             oid = log_paper_order(
                 journal_db,
                 mode=resolved_mode,
@@ -325,6 +388,7 @@ def execute_rebalance_plan(
             decision_status=gate_status,
             proposal_hash=plan_hash,
             simulation_summary=simulation_summary,
+            residual_cash_base=total_residual_base,
         )
 
     # 4b. Gate determinista obligatorio (calidad, simulación y confirmación ligada al hash).
@@ -354,7 +418,7 @@ def execute_rebalance_plan(
             },
         )
         for order in plan.orders:
-            qty = _compute_order_quantity(order, prices_by_ticker)
+            qty, _ = qty_and_res_by_ticker[(order.ticker.upper(), order.action.upper())]
             oid = log_paper_order(
                 journal_db,
                 mode=resolved_mode,
@@ -387,17 +451,39 @@ def execute_rebalance_plan(
             decision_status=gate_status or BLOQUEADO,
             proposal_hash=plan_hash,
             simulation_summary=simulation_summary,
+            residual_cash_base=total_residual_base,
         )
 
     # 5. Ejecución explícita en Paper Trading (--execute).
     requests: list[tuple[RebalanceOrder, BrokerOrderRequest]] = []
     for order in plan.orders:
-        qty = _compute_order_quantity(order, prices_by_ticker)
-        if qty <= 0:
+        t_up = order.ticker.upper()
+        px_base = float((prices_by_ticker or {}).get(t_up, 0.0))
+        if px_base <= 0:
             raise ValueError(
                 f"No hay precio válido para calcular cantidad en {order.ticker} "
                 f"(amount_base={order.amount_base})."
             )
+        qty, _ = qty_and_res_by_ticker[(t_up, order.action.upper())]
+        if qty <= 0:
+            continue
+        c_meta = contracts.get(t_up, {})
+        primary_exch = str(c_meta.get("primaryExchange") or "").strip()
+        exchange = str(c_meta.get("exchange") or "SMART").strip().upper()
+        ccy = str(c_meta.get("currency") or "USD").strip().upper()
+        buf = float(c_meta.get("limit_buffer_pct", 0.005))
+        usd_px = usd_map.get(t_up, 0.0)
+        if usd_px <= 0 and base_ccy == "USD":
+            usd_px = px_base
+        if usd_px > 0:
+            if order.action.upper() == "BUY":
+                lmt_px = round(usd_px * (1.0 + buf), 4)
+            else:
+                lmt_px = round(usd_px * max(0.01, 1.0 - buf), 4)
+            ord_type = "LMT"
+        else:
+            lmt_px = None
+            ord_type = "MKT"
         requests.append(
             (
                 order,
@@ -406,8 +492,17 @@ def execute_rebalance_plan(
                     action=order.action,
                     quantity=qty,
                     amount_base=order.amount_base,
+                    currency=ccy,
+                    order_type=ord_type,
+                    limit_price=lmt_px,
+                    exchange=exchange,
+                    primary_exchange=primary_exch,
                 ),
             )
+        )
+    if not requests:
+        raise ValueError(
+            "Ninguna orden alcanzó al menos 1 acción entera con los precios y montos actuales."
         )
 
     active_client = (
@@ -438,6 +533,7 @@ def execute_rebalance_plan(
             "mode": resolved_mode,
             "orders_count": len(submitted_acks),
             "total_estimated_cost_base": plan.total_estimated_cost_base,
+            "residual_cash_base": total_residual_base,
             "decision_status": gate_status,
             "proposal_hash": plan_hash,
             "simulation_summary": simulation_summary or {},
@@ -479,4 +575,5 @@ def execute_rebalance_plan(
         decision_status=gate_status,
         proposal_hash=plan_hash,
         simulation_summary=simulation_summary,
+        residual_cash_base=total_residual_base,
     )

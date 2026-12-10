@@ -133,12 +133,13 @@ def test_c1_cantidad_acciones_en_pen_y_trazabilidad_fx(
         personal_db=personal_db,
         market_db=market_db,
         journal_db=journal_db,
-        policy_path=POLICY_YAML,
+        policy_path="tests/fixtures/politica_pen.yaml",
         contribution_base=1000.0,
         target_weights={"VWRA": 0.75, "AGGU": 0.15, "IGLN": 0.05, "IUIT": 0.05},
         dry_run=True,
         as_of=date(2026, 11, 20),
         decision_config_path=DECISION_YAML,
+        allow_fractional=True,
     )
     assert res.approved is True
     orders = get_recent_paper_orders(journal_db, limit=10)

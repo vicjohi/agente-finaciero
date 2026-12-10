@@ -1,5 +1,7 @@
 # Plan de ajustes: moneda base PEN, datos gratuitos frescos y endurecimiento
 
+> **Documento histórico (V1):** este borrador fue reemplazado por [`docs/PLAN_PEN_V2.md`](PLAN_PEN_V2.md) y su cierre operativo en [`docs/EVALUACION_2026-12-09.md`](EVALUACION_2026-12-09.md). Se conserva solo como referencia.
+
 *Diciembre 2026. Complementa `docs/PLAN.md`. Cifras de tipo de cambio en este documento son ilustrativas (S/ 3.70 por US$ → 0.27 US$ por S/).*
 
 ## 0. Principio rector

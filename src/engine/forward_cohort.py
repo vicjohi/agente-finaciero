@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -16,6 +17,8 @@ from src.db.journal import (
     list_batch_sweeps,
 )
 from src.engine.batch_sweep import load_untruncated_price_and_fx
+from src.engine.optimizer import resolve_cost_config
+from src.engine.validator import DEFAULT_POLICY_PATH, load_policy
 
 DEFAULT_TARGET_HORIZONS: tuple[int, ...] = (30, 60, 90, 120)
 BASELINE_ORDER: tuple[str, ...] = (
@@ -189,15 +192,37 @@ def init_forward_cohort(
     capital_pen: float = 1500.0,
     target_size: int = 24,
     exclude_tickers: Sequence[str] = ("EXUS",),
-    fx_spread_pct: float = 0.0035,
-    fee_pct: float = 0.001,
-    min_fee_usd: float = 1.0,
-    slippage_pct: float = 0.0005,
+    fx_spread_pct: float | None = None,
+    fee_pct: float | None = None,
+    min_fee_usd: float | None = None,
+    slippage_pct: float | None = None,
+    policy_path: str | Path | None = None,
     target_horizons: Sequence[int] = DEFAULT_TARGET_HORIZONS,
+    whole_shares: bool = False,
 ) -> dict[str, Any]:
     """Inicializa en journal.db una cohorte forward-test idempotente con precios reales."""
     if capital_pen <= 0:
         raise ValueError("capital_pen debe ser positivo.")
+
+    resolved_policy = Path(policy_path or DEFAULT_POLICY_PATH)
+    cfg = load_policy(resolved_policy) if resolved_policy.is_file() else {}
+    resolved_costs = resolve_cost_config(cfg)
+    fx_spread_pct = (
+        float(fx_spread_pct)
+        if fx_spread_pct is not None
+        else float((cfg.get("fx") or {}).get("spread_compra_pct", 0.0035))
+    )
+    fee_pct = float(fee_pct) if fee_pct is not None else resolved_costs["fee_pct"]
+    min_fee_usd = (
+        float(min_fee_usd)
+        if min_fee_usd is not None
+        else float((cfg.get("costos") or {}).get("min_fee_usd", 1.0))
+    )
+    slippage_pct = (
+        float(slippage_pct)
+        if slippage_pct is not None
+        else float((cfg.get("costos") or {}).get("slippage_pct", 0.0005))
+    )
 
     existing = get_forward_cohort(journal_db, name)
     if existing is not None:
@@ -271,7 +296,8 @@ def init_forward_cohort(
             px = float(prices[ticker].loc[:resolved_ts].dropna().iloc[-1])
             alloc = cash_after_fx * w
             fee = min(alloc, max(alloc * rate, float(min_fee_usd))) if alloc > 0 else 0.0
-            sh = max(0.0, alloc - fee) / px if px > 0 else 0.0
+            raw_sh = max(0.0, alloc - fee) / px if px > 0 else 0.0
+            sh = float(math.floor(raw_sh)) if whole_shares else raw_sh
             entry_prices[ticker] = round(px, 6)
             shares[ticker] = round(sh, 8)
             trade_fees_sum += fee
@@ -279,6 +305,7 @@ def init_forward_cohort(
 
         entry_cost_usd = fx_cost + trade_fees_sum
         entry_cost_pct = (entry_cost_usd / usd_gross) if usd_gross > 0 else 0.0
+        residual_cash_usd = max(0.0, cash_after_fx - trade_fees_sum - invested_usd) if whole_shares else 0.0
         portfolios_payload.append(
             {
                 "portfolio_id": pid,
@@ -292,6 +319,7 @@ def init_forward_cohort(
                 "entry_cost_usd": round(entry_cost_usd, 6),
                 "entry_cost_pct": round(entry_cost_pct, 6),
                 "initial_invested_usd": round(invested_usd, 6),
+                "residual_cash_usd": round(residual_cash_usd, 6),
                 "backtest_ref": backtest_ref,
             }
         )
@@ -390,11 +418,12 @@ def evaluate_forward_cohort(
             liq_ret_pen = 0.0
         else:
             shares: dict[str, float] = p.get("shares") or {}
+            residual_cash_usd = float(p.get("residual_cash_usd", 0.0))
             entry_prices: dict[str, float] = p.get("entry_prices") or {}
             tickers = [t for t in shares if t in prices.columns]
             win_px = prices.loc[(prices.index >= start_dt) & (prices.index <= end_dt), tickers]
             if win_px.empty or len(tickers) != len(shares):
-                cur_usd = float(p["initial_invested_usd"])
+                cur_usd = float(p["initial_invested_usd"]) + residual_cash_usd
                 curve_vals = np.array([cur_usd], dtype=float)
                 last_px_map = {t: float(entry_prices.get(t, 0.0)) for t in shares}
             else:
@@ -402,8 +431,8 @@ def evaluate_forward_cohort(
                 for t in tickers:
                     if pd.isna(filled[t].iloc[0]) and t in entry_prices:
                         filled.iloc[0, filled.columns.get_loc(t)] = float(entry_prices[t])
-                filled = filled.ffill().bfill()
-                curve_series = sum(filled[t] * float(shares[t]) for t in tickers)
+                filled = filled.ffill()
+                curve_series = sum(filled[t] * float(shares[t]) for t in tickers) + residual_cash_usd
                 curve_vals = curve_series.to_numpy(dtype=float)
                 cur_usd = float(curve_vals[-1])
                 last_px_map = {t: float(filled[t].iloc[-1]) for t in tickers}
@@ -412,11 +441,16 @@ def evaluate_forward_cohort(
             ret_usd = ((cur_usd / usd_gross) - 1.0) if usd_gross > 0 else 0.0
             ret_pen = ((cur_pen / capital_pen) - 1.0) if capital_pen > 0 else 0.0
             fx_contrib_pen = ret_pen - ret_usd
-            peaks = np.maximum.accumulate(curve_vals)
-            dd = np.where(peaks > 0.0, (curve_vals / peaks) - 1.0, 0.0)
-            mdd = float(dd.min()) if dd.size else 0.0
+            if not win_px.empty and len(tickers) == len(shares):
+                fx_curve = fx_series.reindex(filled.index).ffill().to_numpy(dtype=float)
+                curve_pen = np.where(fx_curve > 0.0, curve_vals / fx_curve, 0.0)
+                peaks_pen = np.maximum.accumulate(curve_pen)
+                dd = np.where(peaks_pen > 0.0, (curve_pen / peaks_pen) - 1.0, 0.0)
+                mdd = float(dd.min()) if dd.size else 0.0
+            else:
+                mdd = 0.0
 
-            net_usd_after_sell = 0.0
+            net_usd_after_sell = residual_cash_usd
             for t, sh in shares.items():
                 pos_usd = last_px_map.get(t, 0.0) * float(sh)
                 if pos_usd > 0:
@@ -644,4 +678,10 @@ def render_forward_markdown(report: dict[str, Any]) -> str:
             f"S/ {r['liquidation_value_pen']:.2f} | "
             f"{r['return_pen']:+.2%} | {r['return_usd']:+.2%} | {r['max_drawdown']:.2%} | {r['entry_cost_pct']:.2%} |"
         )
+    lines.extend(
+        [
+            "",
+            "> **Nota metodológica (P3):** La entrada al cierre del mismo día es una estimación optimista (no ejecutable al mismo cierre) y `MDD` está calculado sobre la curva en `PEN`. Los ETFs domiciliados en EE. UU. del laboratorio tienen tratamiento tributario distinto a los UCITS.",
+        ]
+    )
     return "\n".join(lines)

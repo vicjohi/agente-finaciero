@@ -78,6 +78,21 @@ def _build_etf_lookup(policy: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return lookup
 
 
+def resolve_cost_config(policy: dict[str, Any] | None) -> dict[str, float]:
+    """Resuelve los parámetros unificados de costos desde config/politica.yaml."""
+    cfg = policy or {}
+    costos = cfg.get("costos") or {}
+    fx_cfg = cfg.get("fx") or {}
+    include_fx = bool(cfg.get("costo_operacion_incluye_fx", False))
+    return {
+        "fee_pct": float(costos.get("fee_pct", 0.001)),
+        "slippage_pct": float(costos.get("slippage_pct", 0.0)),
+        "min_fee_usd": float(costos.get("min_fee_usd", 0.0)),
+        "fx_spread_compra_pct": float(fx_cfg.get("spread_compra_pct", 0.0)) if include_fx else 0.0,
+        "fx_spread_venta_pct": float(fx_cfg.get("spread_venta_pct", 0.0)) if include_fx else 0.0,
+    }
+
+
 def load_price_matrix(
     market_db_path: str | Path,
     *,
@@ -129,9 +144,11 @@ def compute_rebalance_plan(
     contribution_base: float = 0.0,
     liquidity_base: float | None = None,
     monthly_expense_base: float | None = None,
-    fee_pct: float = 0.001,
+    fee_pct: float | None = None,
     fx_spread_pct: float = 0.0,
-    slippage_pct: float = 0.0,
+    slippage_pct: float | None = None,
+    min_fee_usd: float | None = None,
+    fx_pen_usd: float | None = None,
     allow_sells: bool = True,
     policy: dict[str, Any] | None = None,
     policy_path: str | Path | None = None,
@@ -139,27 +156,46 @@ def compute_rebalance_plan(
     """Calcula órdenes deterministas para volver a los pesos objetivo respetando politica.yaml."""
     cfg = policy if policy is not None else load_policy(policy_path)
     etf_lookup = _build_etf_lookup(cfg)
+    cost_cfg = resolve_cost_config(cfg)
+    resolved_fee_pct = float(fee_pct) if fee_pct is not None else cost_cfg["fee_pct"]
+    resolved_slippage_pct = (
+        float(slippage_pct) if slippage_pct is not None else cost_cfg["slippage_pct"]
+    )
+    resolved_min_fee_usd = (
+        float(min_fee_usd) if min_fee_usd is not None else cost_cfg["min_fee_usd"]
+    )
+    base_ccy = str(cfg.get("moneda_base", "USD")).strip().upper()
     banda = float(cfg["banda_rebalanceo"])
     min_liq_months = float(cfg["liquidez_meses_gasto"])
     max_cost_pct = float(cfg["costo_operacion_max_pct"])
 
     if contribution_base < 0:
         raise ValueError("contribution_base no puede ser negativo")
-    if fee_pct < 0:
+    if resolved_fee_pct < 0:
         raise ValueError("fee_pct no puede ser negativo")
     if fx_spread_pct < 0:
         raise ValueError("fx_spread_pct no puede ser negativo")
-    if slippage_pct < 0:
+    if resolved_slippage_pct < 0:
         raise ValueError("slippage_pct no puede ser negativo")
+    if resolved_min_fee_usd < 0:
+        raise ValueError("min_fee_usd no puede ser negativo")
 
-    include_fx = bool(cfg.get("costo_operacion_incluye_fx", False))
-    fx_cfg = cfg.get("fx") or {}
     buy_fx_spread = (
-        float(fx_spread_pct)
-        if fx_spread_pct > 0
-        else (float(fx_cfg.get("spread_compra_pct", 0.0)) if include_fx else 0.0)
+        float(fx_spread_pct) if fx_spread_pct > 0 else cost_cfg["fx_spread_compra_pct"]
     )
-    sell_fx_spread = float(fx_cfg.get("spread_venta_pct", 0.0)) if include_fx else 0.0
+    sell_fx_spread = cost_cfg["fx_spread_venta_pct"]
+
+    if resolved_min_fee_usd > 0:
+        if base_ccy == "USD":
+            min_fee_base = resolved_min_fee_usd
+        elif fx_pen_usd is not None and float(fx_pen_usd) > 0:
+            min_fee_base = resolved_min_fee_usd / float(fx_pen_usd)
+        elif min_fee_usd is not None:
+            min_fee_base = resolved_min_fee_usd
+        else:
+            min_fee_base = 0.0
+    else:
+        min_fee_base = 0.0
 
     pos = {str(k).upper(): max(0.0, float(v)) for k, v in positions_base.items()}
     norm_targets = _normalize_weights(target_weights)
@@ -247,7 +283,9 @@ def compute_rebalance_plan(
             continue
         action = "BUY" if diff > 0 else "SELL"
         amount = round(abs(diff), 4)
-        order_cost_pct = float(fee_pct) + float(slippage_pct) + (
+        broker_fee_base = max(amount * resolved_fee_pct, min_fee_base) if amount > 0 else 0.0
+        broker_fee_pct = (broker_fee_base / amount) if amount > 0 else 0.0
+        order_cost_pct = broker_fee_pct + resolved_slippage_pct + (
             buy_fx_spread if action == "BUY" else sell_fx_spread
         )
         est_cost = round(amount * order_cost_pct, 4)

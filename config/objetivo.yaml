@@ -1,0 +1,10 @@
+# Cartera objetivo explícita (Nivel 3 — solo cambia con confirmación humana).
+# Debe cumplir estrictamente config/politica.yaml (núcleo 70-90%, satélites <= 25% y <= 5% por activo).
+schema_version: 1
+updated_at: "2026-12-09"
+pesos_objetivo:
+  VWRA: 0.66
+  AGGU: 0.20
+  IUIT: 0.045
+  DTLA: 0.045
+  IGLN: 0.05

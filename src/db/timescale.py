@@ -98,7 +98,11 @@ def build_timescale_dsn(
     p = str(port or os.getenv("TIMESCALE_PORT", "5432"))
     db = dbname or os.getenv("TIMESCALE_DB", "fin_analytics")
     u = user or os.getenv("TIMESCALE_USER", "fin_agent")
-    pw = password if password is not None else os.getenv("TIMESCALE_PASSWORD", "changeme_local_only")
+    pw = password if password is not None else os.getenv("TIMESCALE_PASSWORD", "")
+    if not str(pw).strip():
+        raise ValueError(
+            "TIMESCALE_PASSWORD es obligatorio para conectar a TimescaleDB (defínelo en .env o pasa password=...)."
+        )
     return f"postgresql://{u}:{pw}@{h}:{p}/{db}"
 
 
@@ -146,6 +150,31 @@ def connect_timescale(dsn: str | None = None) -> Any:
     return psycopg.connect(resolved_dsn)
 
 
+def _exec_schema_sql(pg_conn: Any, sql_text: str) -> None:
+    if hasattr(pg_conn, "autocommit"):
+        prev_autocommit = bool(pg_conn.autocommit)
+        pg_conn.autocommit = True
+        try:
+            statements = [
+                stmt.strip()
+                for stmt in sql_text.split(";")
+                if any(
+                    line.strip() and not line.strip().startswith("--")
+                    for line in stmt.splitlines()
+                )
+            ]
+            with pg_conn.cursor() as cur:
+                for stmt in statements:
+                    cur.execute(stmt)
+        finally:
+            pg_conn.autocommit = prev_autocommit
+    else:
+        with pg_conn.cursor() as cur:
+            cur.execute(sql_text)
+        if hasattr(pg_conn, "commit"):
+            pg_conn.commit()
+
+
 def ensure_timescale_schema(
     dsn: str | None = None,
     *,
@@ -155,16 +184,11 @@ def ensure_timescale_schema(
     """Aplica de forma idempotente el esquema de hypertables y vistas en TimescaleDB."""
     sql_text = load_init_sql(sql_path)
     if conn is not None:
-        with conn.cursor() as cur:
-            cur.execute(sql_text)
-        if hasattr(conn, "commit"):
-            conn.commit()
+        _exec_schema_sql(conn, sql_text)
         return
 
     with connect_timescale(dsn) as pg_conn:
-        with pg_conn.cursor() as cur:
-            cur.execute(sql_text)
-        pg_conn.commit()
+        _exec_schema_sql(pg_conn, sql_text)
 
 
 def _to_utc_ts(raw_date: Any) -> str:

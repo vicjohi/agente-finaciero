@@ -9,7 +9,9 @@
 - **Objetivo:** Hacer crecer el patrimonio real en soles (`PEN`) a largo plazo mediante una cartera diversificada, de bajo costo y gestión pasiva disciplinada.
 - **Horizonte de inversión:** Largo plazo (≥ 10 años) para el portafolio invertido.
 - **Moneda base de referencia y consolidación:** `PEN` (soles peruanos). Los ETFs globales se cotizan en `USD` y toda valoración, tamaño de orden, costo y desempeño se convierte y consolida a `PEN` al tipo de cambio del corte (`PEN/USD`, referencia `bcrp_interbancario`).
-- **Principio rector:** *Python calcula, el LLM explica.* Ninguna orden se ejecuta sin validación determinista, simulación previa y confirmación humana explícita.
+- **Cartera objetivo explícita (`config/objetivo.yaml`, Nivel 3):** la desviación y el rebalanceo se miden siempre contra `config/objetivo.yaml` validado frente a esta política (nunca contra la cartera actual ni contra un 80/20 sin satélites).
+- **Privacidad hacia LLM externo (`D7`):** por defecto opera el modelo local (`LLM_PROVIDER=hybrid`); si se consulta un LLM externo, solo se envían pesos porcentuales, métricas y el estado del control (nunca saldos ni montos absolutos).
+- **Principio rector:** *Python calcula, el LLM explica.* Ninguna orden se ejecuta sin validación determinista, simulación previa en `PEN` y confirmación humana explícita.
 
 ---
 
@@ -66,11 +68,11 @@ El éxito operativo del sistema se mide primero por disciplina de proceso (evalu
 
 - **Banda de rebalanceo:** **±5%** (`banda_rebalanceo: 0.05`) sobre el peso objetivo de cada bloque o posición objetivo.
 - **Prioridad de aportes nuevos:** ante una desviación que rompa la banda, se prioriza dirigir **aportes nuevos** hacia los activos subponderados sin vender posiciones existentes, minimizando comisiones, spread cambiario e impacto fiscal.
-- **Regla de acumulación de ticket mínimo (`aporte_minimo_pen: 2500`):** con spread cambiario `PEN/USD` de `0.35%` y mínimo operativo por orden de bróker (`~US$ 1.00`), los aportes en soles se acumulan hasta **≥ S/ 2,500** concentrados en 1 ETF por orden (o en caja `PEN` remunerada mientras se acumula) para respetar el tope integral de `0.50%`.
+- **Regla de acumulación de ticket mínimo (`aporte_minimo_pen: 2500`, `D9`):** con spread cambiario `PEN/USD` de `0.35%`, slippage de `0.05%` y mínimo operativo por orden de bróker (`US$ 1.00`, sección `costos` en `config/politica.yaml`), los aportes en soles menores a `S/ 2,500` (o cuyo costo con mínimo supere `0.50%`) quedan en `NO_ACTUAR` y se acumulan en caja `PEN` remunerada para concentrarse en 1 ETF núcleo por orden y rotar un satélite por trimestre dentro de la banda `±5%`.
 - **Venta solo por exceso severo o cambio estructural:** solo se venden posiciones si el aporte nuevo no alcanza para corregir una ruptura sostenida de banda o un límite máximo de política.
-- **Límites de costo:**
+- **Límites de costo (`D8`):**
   - TER máximo por ETF: **0.25%** (`ter_max: 0.0025`).
-  - Costo máximo estimado por operación todo incluido (`costo_operacion_incluye_fx: true`): **0.50%** (`costo_operacion_max_pct: 0.005`), sumando comisión de bróker, slippage y spread cambiario real de **0.35%** (`fx.spread_compra_pct: 0.0035`, `fx.spread_venta_pct: 0.0035`).
+  - Costo máximo estimado por operación todo incluido (`costo_operacion_incluye_fx: true`): **0.50%** (`costo_operacion_max_pct: 0.005`), sumando `costos.fee_pct` (`0.10%`, con mínimo `costos.min_fee_usd: 1.00`), `costos.slippage_pct` (`0.05%`) y spread cambiario real de **0.35%** (`fx.spread_compra_pct: 0.0035`, `fx.spread_venta_pct: 0.0035`).
 
 ---
 

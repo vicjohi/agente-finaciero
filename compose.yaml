@@ -1,11 +1,24 @@
 name: fin-agent
 
+x-env-common: &env-common
+  - path: .env
+    required: false
+
+x-env-llm: &env-llm
+  - path: .env
+    required: false
+  - path: .env.llm
+    required: false
+
+x-env-broker: &env-broker
+  - path: .env
+    required: false
+  - path: .env.broker
+    required: false
+
 x-base: &base
   image: fin-agent:local
   build: .
-  env_file:
-    - path: .env
-      required: false
   environment:
     TZ: ${TZ:-UTC}
     HF_HUB_OFFLINE: '1'
@@ -20,6 +33,7 @@ x-base: &base
 services:
   agent:
     <<: *base
+    env_file: *env-llm
     profiles: [agent]
     command: [python, -m, src.agent.main]
     stdin_open: true
@@ -33,6 +47,7 @@ services:
 
   simulator:
     <<: *base
+    env_file: *env-common
     profiles: [sim]
     command: [python, -m, src.engine.simulator]
     volumes:
@@ -43,6 +58,7 @@ services:
 
   sync:
     <<: *base
+    env_file: *env-common
     profiles: [sync]
     command: [python, -m, src.jobs.sync_market]
     volumes:
@@ -51,6 +67,7 @@ services:
 
   ingest:
     <<: *base
+    env_file: *env-common
     profiles: [ingest]
     command: [python, -m, src.jobs.ingest_personal]
     volumes:
@@ -63,6 +80,7 @@ services:
 
   convert:
     <<: *base
+    env_file: *env-common
     profiles: [convert]
     command: [python, -m, src.jobs.convert_bank_csv]
     volumes:
@@ -71,6 +89,7 @@ services:
 
   watcher:
     <<: *base
+    env_file: *env-common
     profiles: [always-on]
     command: [python, -m, src.jobs.watcher]
     restart: unless-stopped
@@ -80,7 +99,10 @@ services:
       - ./config:/app/config:ro
 
   ib-gateway:
-    image: ghcr.io/gnzsnz/ib-gateway:stable
+    image: ghcr.io/gnzsnz/ib-gateway:10.30.1s
+    env_file:
+      - path: .env.broker
+        required: false
     profiles: [broker]
     restart: unless-stopped
     environment:
@@ -95,6 +117,7 @@ services:
 
   executor:
     <<: *base
+    env_file: *env-broker
     profiles: [broker]
     command: [python, -m, src.jobs.run_paper]
     networks:
@@ -107,6 +130,7 @@ services:
 
   fetch-models:
     <<: *base
+    env_file: *env-common
     profiles: [setup]
     command: [python, -m, src.jobs.fetch_models]
     environment:
@@ -122,6 +146,7 @@ services:
 
   backup:
     <<: *base
+    env_file: *env-common
     profiles: [backup]
     command: [python, -m, src.jobs.backup]
     volumes:
@@ -131,7 +156,7 @@ services:
       - ./backups:/backups
 
   ollama:
-    image: ollama/ollama
+    image: ollama/ollama:0.5.4
     profiles: [local-llm]
     ports:
       - '127.0.0.1:11434:11434'
@@ -139,13 +164,13 @@ services:
       - ollama:/root/.ollama
 
   timescaledb:
-    image: timescale/timescaledb:latest-pg16
+    image: timescale/timescaledb:2.17.2-pg16
     profiles: [analytics]
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${TIMESCALE_DB:-fin_analytics}
       POSTGRES_USER: ${TIMESCALE_USER:-fin_agent}
-      POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:-changeme_local_only}
+      POSTGRES_PASSWORD: ${TIMESCALE_PASSWORD:-}
       TZ: ${TZ:-UTC}
     ports:
       - '127.0.0.1:${TIMESCALE_PORT:-5432}:5432'
@@ -160,6 +185,7 @@ services:
 
   analytics-sync:
     <<: *base
+    env_file: *env-common
     profiles: [analytics]
     command: [python, -m, src.jobs.sync_timescale]
     volumes:

@@ -4,14 +4,37 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
+import yaml
 from dotenv import load_dotenv
 
 DEFAULT_IBKR_HOST = "ib-gateway"
 DEFAULT_IBKR_PAPER_PORT = 4004
+DEFAULT_CONTRACTS_PATH = Path("config/contratos.yaml")
 ALLOWED_PAPER_PORTS = {4002, 4004, 7497}
 BLOCKED_LIVE_PORTS = {4001, 7496}
+
+
+def load_contracts_config(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Carga especificaciones de contratos IBKR (primaryExchange, lotaje, fraccionales)."""
+    cfg_path = Path(path or DEFAULT_CONTRACTS_PATH)
+    if not cfg_path.is_file():
+        return {}
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        return {}
+    defaults = dict(data.get("defaults") or {})
+    contracts_raw = data.get("contracts") or {}
+    resolved: dict[str, dict[str, Any]] = {}
+    for raw_t, meta in contracts_raw.items():
+        if not isinstance(meta, dict):
+            continue
+        ticker = str(raw_t).strip().upper()
+        merged = {**defaults, **meta}
+        resolved[ticker] = merged
+    return resolved
 
 
 class LiveTradingBlockedError(PermissionError):
@@ -29,6 +52,8 @@ class BrokerOrderRequest:
     currency: str = "USD"
     order_type: str = "MKT"
     limit_price: float | None = None
+    exchange: str = "SMART"
+    primary_exchange: str = ""
 
 
 @dataclass(frozen=True)
@@ -151,13 +176,28 @@ class IBKRGatewayClient:
 
         from ib_async import LimitOrder, MarketOrder, Stock
 
-        contract = Stock(order.ticker.strip().upper(), "SMART", order.currency.strip().upper())
+        stock_kwargs: dict[str, Any] = {}
+        if order.primary_exchange and str(order.primary_exchange).strip():
+            stock_kwargs["primaryExchange"] = str(order.primary_exchange).strip()
+        contract = Stock(
+            order.ticker.strip().upper(),
+            (order.exchange or "SMART").strip().upper(),
+            order.currency.strip().upper(),
+            **stock_kwargs,
+        )
         if order.order_type.upper() == "LMT" and order.limit_price is not None:
             ib_order = LimitOrder(action, float(order.quantity), float(order.limit_price))
         else:
             ib_order = MarketOrder(action, float(order.quantity))
 
         trade = self._ib.placeOrder(contract, ib_order)
+        if hasattr(self._ib, "sleep"):
+            pending_statuses = {"", "PendingSubmit", "ApiPending", "PreSubmitted"}
+            for _ in range(10):
+                cur_status = str(getattr(getattr(trade, "orderStatus", None), "status", ""))
+                if cur_status not in pending_statuses:
+                    break
+                self._ib.sleep(0.2)
         order_id = str(getattr(getattr(trade, "order", None), "orderId", ""))
         status = str(getattr(getattr(trade, "orderStatus", None), "status", "Submitted"))
         return BrokerOrderAck(

@@ -223,7 +223,7 @@ def test_dry_run_por_defecto_registra_sin_enviar_al_broker(
     exit_code = run_paper_main(
         [
             "--contribution",
-            "1000",
+            "100000",
             "--targets",
             "VWRA=0.66,AGGU=0.20,IUIT=0.045,DTLA=0.045,IGLN=0.05",
             "--as-of",
@@ -271,7 +271,7 @@ def test_execute_bloqueado_sin_confirm_hash_o_con_datos_caducos(
         [
             "--execute",
             "--contribution",
-            "1000",
+            "100000",
             "--targets",
             "VWRA=0.66,AGGU=0.20,IUIT=0.045,DTLA=0.045,IGLN=0.05",
             "--as-of",
@@ -301,7 +301,7 @@ def test_execute_bloqueado_sin_confirm_hash_o_con_datos_caducos(
             "--confirm-hash",
             "0" * 64,
             "--contribution",
-            "1000",
+            "100000",
             "--targets",
             "VWRA=0.66,AGGU=0.20,IUIT=0.045,DTLA=0.045,IGLN=0.05",
             "--as-of",
@@ -328,7 +328,7 @@ def test_execute_bloqueado_sin_confirm_hash_o_con_datos_caducos(
         market_db=market_db,
         journal_db=journal_db,
         policy_path=POLICY_YAML,
-        contribution_base=1000.0,
+        contribution_base=100000.0,
         target_weights={"VWRA": 0.66, "AGGU": 0.20, "IUIT": 0.045, "DTLA": 0.045, "IGLN": 0.05},
         dry_run=True,
         as_of=date(2026, 11, 20),
@@ -339,7 +339,7 @@ def test_execute_bloqueado_sin_confirm_hash_o_con_datos_caducos(
         market_db=market_db,
         journal_db=journal_db,
         policy_path=POLICY_YAML,
-        contribution_base=1000.0,
+        contribution_base=100000.0,
         target_weights={"VWRA": 0.66, "AGGU": 0.20, "IUIT": 0.045, "DTLA": 0.045, "IGLN": 0.05},
         dry_run=False,
         broker_client=mock_client,
@@ -374,7 +374,7 @@ def test_execute_en_paper_envia_ordenes_y_registra_en_journal_db(
     rc_dry = run_paper_main(
         [
             "--contribution",
-            "1000",
+            "100000",
             "--targets",
             "VWRA=0.66,AGGU=0.20,IUIT=0.045,DTLA=0.045,IGLN=0.05",
             "--as-of",
@@ -403,7 +403,7 @@ def test_execute_en_paper_envia_ordenes_y_registra_en_journal_db(
             "--confirm-hash",
             confirmed_hash,
             "--contribution",
-            "1000",
+            "100000",
             "--targets",
             "VWRA=0.66,AGGU=0.20,IUIT=0.045,DTLA=0.045,IGLN=0.05",
             "--as-of",

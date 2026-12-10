@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import yaml
 from src.db.schema import connect_sqlite
 
 DEFAULT_POLICY_PATH = Path("config/politica.yaml")
+DEFAULT_OBJECTIVE_PATH = Path("config/objetivo.yaml")
 _EPSILON = 1e-9
 
 
@@ -45,6 +47,74 @@ def load_policy(policy_path: str | Path | None = None) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Formato inválido en {path}")
     return data
+
+
+def load_target_portfolio(
+    objetivo_path: str | Path | None = None,
+    *,
+    policy: dict[str, Any] | None = None,
+    policy_path: str | Path | None = None,
+) -> dict[str, float]:
+    """Carga y valida config/objetivo.yaml contra politica.yaml (falla cerrado)."""
+    path = Path(objetivo_path or DEFAULT_OBJECTIVE_PATH)
+    if not path.is_file():
+        raise FileNotFoundError(f"No se encontró el archivo de cartera objetivo: {path}")
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("pesos_objetivo"), dict):
+        raise ValueError(f"Formato inválido en '{path}': falta mapeo 'pesos_objetivo'.")
+
+    raw_weights = data["pesos_objetivo"]
+    if not raw_weights:
+        raise ValueError(f"'{path}': 'pesos_objetivo' no puede estar vacío.")
+
+    cfg = policy if policy is not None else load_policy(policy_path)
+    etf_lookup: dict[str, dict[str, Any]] = {
+        str(etf["ticker"]).strip().upper(): etf
+        for etf in cfg.get("universo_etfs", [])
+    }
+
+    normalized: dict[str, float] = {}
+    block_sums = {"nucleo": 0.0, "satelites": 0.0}
+    sat_weights: dict[str, float] = {}
+    asset_ters: dict[str, float] = {}
+
+    for raw_t, raw_w in raw_weights.items():
+        ticker = str(raw_t).strip().upper()
+        if isinstance(raw_w, bool):
+            raise ValueError(f"Peso inválido para {ticker} en '{path}': {raw_w!r}")
+        w = float(raw_w)
+        if not math.isfinite(w) or w <= 0:
+            raise ValueError(f"Peso debe ser finito y positivo para {ticker} en '{path}': {raw_w!r}")
+        if ticker not in etf_lookup:
+            raise ValueError(f"Ticker '{ticker}' en '{path}' no existe en universo_etfs de politica.yaml.")
+        meta = etf_lookup[ticker]
+        bloque = str(meta.get("bloque", "")).strip().lower()
+        if bloque not in {"nucleo", "satelites"}:
+            raise ValueError(
+                f"Ticker '{ticker}' en '{path}' tiene bloque '{bloque}' (solo nucleo o satelites permitidos)."
+            )
+        normalized[ticker] = normalized.get(ticker, 0.0) + w
+        block_sums[bloque] += w
+        if bloque == "satelites":
+            sat_weights[ticker] = sat_weights.get(ticker, 0.0) + w
+        if "ter" in meta:
+            asset_ters[ticker] = float(meta["ter"])
+
+    total = sum(normalized.values())
+    if abs(total - 1.0) > 1e-4:
+        raise ValueError(f"'{path}': la suma de pesos_objetivo debe ser 1.0 (actual={total:.6f}).")
+
+    res = validate_portfolio(
+        policy=cfg,
+        block_weights=block_sums,
+        satellite_weights=sat_weights if sat_weights else None,
+        asset_ters=asset_ters if asset_ters else None,
+    )
+    if not res.approved:
+        errs = "; ".join(f"{a.code}: {a.message}" for a in res.alerts if a.severity == "ERROR")
+        raise ValueError(f"Cartera objetivo en '{path}' incumple politica.yaml: {errs}")
+
+    return normalized
 
 
 def validate_portfolio(

@@ -220,6 +220,18 @@ CREATE TABLE IF NOT EXISTS forward_cohort_portfolios (
 
 CREATE INDEX IF NOT EXISTS idx_forward_cohort_portfolios_cohort
     ON forward_cohort_portfolios (cohort_id, family, portfolio_id);
+
+CREATE TABLE IF NOT EXISTS data_health_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    source_job TEXT NOT NULL,
+    status TEXT NOT NULL,
+    ticker TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_data_health_log_timestamp
+    ON data_health_log (timestamp);
 """
 
 
@@ -1335,3 +1347,70 @@ def list_forward_cohorts(db_path: str | Path | None = None) -> list[dict[str, An
             "SELECT * FROM forward_cohorts ORDER BY id DESC"
         ).fetchall()
     return [_row_to_forward_cohort_header(r) for r in rows]
+
+
+def log_data_health_event(
+    db_path: str | Path | None,
+    *,
+    source_job: str,
+    status: str,
+    ticker: str = "",
+    details: dict[str, Any] | None = None,
+    timestamp: datetime | None = None,
+) -> int:
+    """Registra eventos de salud de datos o divergencias de fuentes en journal.db."""
+    resolved = init_journal_db(db_path)
+    ts_iso = _utc_iso(timestamp)
+    details_json = json.dumps(details or {}, ensure_ascii=False, sort_keys=True)
+    with _connect_journal(resolved, read_only=False) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO data_health_log (timestamp, source_job, status, ticker, details_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                ts_iso,
+                str(source_job).strip(),
+                str(status).strip().upper(),
+                str(ticker or "").strip().upper(),
+                details_json,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def get_recent_data_health_logs(
+    db_path: str | Path | None = None,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Consulta eventos recientes de data_health_log en journal.db (:ro)."""
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return []
+    with _connect_journal(resolved, read_only=True) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='data_health_log'"
+        ).fetchone()
+        if not has_table:
+            return []
+        rows = conn.execute(
+            """
+            SELECT id, timestamp, source_job, status, ticker, details_json
+            FROM data_health_log
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "timestamp": r["timestamp"],
+            "source_job": r["source_job"],
+            "status": r["status"],
+            "ticker": r["ticker"],
+            "details": json.loads(r["details_json"] or "{}"),
+        }
+        for r in rows
+    ]

@@ -87,6 +87,14 @@ FROM sector_prices
 GROUP BY bucket, sector, ticker
 WITH NO DATA;
 
+SELECT add_continuous_aggregate_policy(
+    'cagg_sector_daily',
+    start_offset => INTERVAL '30 days',
+    end_offset => INTERVAL '1 day',
+    schedule_interval => INTERVAL '1 day',
+    if_not_exists => TRUE
+);
+
 CREATE OR REPLACE VIEW v_sector_heatmap AS
 WITH ordered AS (
     SELECT

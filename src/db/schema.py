@@ -376,6 +376,19 @@ etf_liq AS (
     FROM v_posiciones
     WHERE bloque = 'liquidez'
 ),
+gasto_closed AS (
+    SELECT year_month, total_gasto_base
+    FROM v_gasto_mensual
+    WHERE year_month < strftime('%Y-%m', 'now')
+),
+gasto_source AS (
+    SELECT year_month, total_gasto_base
+    FROM gasto_closed
+    UNION ALL
+    SELECT year_month, total_gasto_base
+    FROM v_gasto_mensual
+    WHERE NOT EXISTS (SELECT 1 FROM gasto_closed)
+),
 gasto_recent6 AS (
     SELECT
         total_gasto_base,
@@ -383,7 +396,7 @@ gasto_recent6 AS (
         COUNT(*) OVER () AS cnt
     FROM (
         SELECT total_gasto_base
-        FROM v_gasto_mensual
+        FROM gasto_source
         ORDER BY year_month DESC
         LIMIT 6
     )

@@ -1,5 +1,7 @@
 # Secretos y entorno local
 .env
+.env.llm
+.env.broker
 .env.local
 .env.*.local
 

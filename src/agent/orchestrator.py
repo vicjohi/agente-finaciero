@@ -12,7 +12,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from src.agent import llm
-from src.broker.paper_executor import prices_in_base
+from src.broker.ibkr_client import load_contracts_config
 from src.db.journal import log_agent_query, log_validator_alerts
 from src.db.rag import TextEmbedder, search_documents
 from src.db.schema import (
@@ -30,17 +30,25 @@ from src.engine.decision_gate import (
     proposal_hash as compute_proposal_hash,
     validate_market_data_quality,
 )
+from src.engine.fx import (
+    FxStaleError,
+    FxUnavailableError,
+    get_usd_per_pen,
+    prices_in_base,
+)
 from src.engine.optimizer import (
     PortfolioMetrics,
     RebalancePlan,
     compute_portfolio_metrics_from_db,
     compute_rebalance_plan,
+    resolve_cost_config,
 )
 from src.engine.simulator import simulate_from_market_db
 from src.engine.validator import (
     ValidationResult,
     compute_effective_liquidity_base,
     load_policy,
+    load_target_portfolio,
     validate_from_personal_db,
 )
 
@@ -153,33 +161,85 @@ def _read_personal_state(personal_db_path: Path) -> dict[str, Any]:
     }
 
 
-def _default_target_weights(
-    policy: dict[str, Any],
-    snapshot: dict[str, Any],
-) -> dict[str, float]:
-    positions = snapshot.get("positions", [])
-    invested_tickers = [
-        str(p["ticker"]).upper()
-        for p in positions
-        if p.get("bloque") in {"nucleo", "satelites"} and float(p.get("valor_mercado_base", 0.0)) > 0
-    ]
-    if invested_tickers:
-        # Si hay benchmark en política y coincide con posiciones, usar ponderación equitativa o 80/20 base.
-        if set(["VWRA", "AGGU"]).issubset(set(invested_tickers)) and len(invested_tickers) == 2:
-            return {"VWRA": 0.80, "AGGU": 0.20}
-        bench = policy.get("benchmark_retorno") or {}
-        if "VWRA" in invested_tickers and len(invested_tickers) == 1:
-            return {"VWRA": 1.0}
-        return {
-            str(p["ticker"]).upper(): float(p["peso_portafolio_invertido"])
-            for p in positions
-            if p.get("bloque") in {"nucleo", "satelites"} and float(p.get("peso_portafolio_invertido", 0.0)) > 0
-        }
+def _sanitize_payload_for_external_llm(payload: dict[str, Any]) -> dict[str, Any]:
+    """Elimina montos, saldos y cantidades absolutas antes de enviar datos a un LLM externo."""
+    sanitized: dict[str, Any] = {
+        "moneda_base": payload.get("moneda_base"),
+        "privacy_mode": "external_redacted",
+    }
 
-    bench = policy.get("benchmark_retorno") or {}
-    vwra_w = float(bench.get("VWRA", 0.80))
-    bonos_w = float(bench.get("BONOS_GLOBAL", 0.20))
-    return {"VWRA": vwra_w, "AGGU": bonos_w}
+    snap = payload.get("personal_state")
+    if isinstance(snap, dict):
+        if not snap.get("available"):
+            sanitized["personal_state"] = {"available": False}
+        else:
+            liq = snap.get("liquidity") or {}
+            pat = snap.get("patrimonio") or {}
+            sanitized["personal_state"] = {
+                "available": True,
+                "personal_date": snap.get("personal_date"),
+                "fx_ref_currencies": snap.get("fx_ref_currencies"),
+                "fx_ref_date": snap.get("fx_ref_date"),
+                "positions": [
+                    {
+                        "ticker": p.get("ticker"),
+                        "bloque": p.get("bloque"),
+                        "peso_portafolio_invertido": p.get("peso_portafolio_invertido"),
+                        "ter": p.get("ter"),
+                    }
+                    for p in (snap.get("positions") or [])
+                ],
+                "blocks": [
+                    {
+                        "bloque": b.get("bloque"),
+                        "peso_portafolio_invertido": b.get("peso_portafolio_invertido"),
+                    }
+                    for b in (snap.get("blocks") or [])
+                ],
+                "liquidity": (
+                    {"meses_liquidez": liq.get("meses_liquidez")}
+                    if "meses_liquidez" in liq
+                    else {}
+                ),
+                "patrimonio": (
+                    {
+                        k: pat.get(k)
+                        for k in ("peso_nucleo", "peso_satelites", "meses_liquidez")
+                        if k in pat
+                    }
+                    if pat
+                    else {}
+                ),
+            }
+    else:
+        sanitized["personal_state"] = snap
+
+    sanitized["validation"] = payload.get("validation")
+
+    reb = payload.get("rebalance_plan")
+    if isinstance(reb, dict):
+        sanitized["rebalance_plan"] = {
+            "needs_rebalance": reb.get("needs_rebalance"),
+            "orders": [
+                {
+                    "ticker": o.get("ticker"),
+                    "bloque": o.get("bloque"),
+                    "action": o.get("action"),
+                    "cost_pct": o.get("cost_pct"),
+                    "current_weight": o.get("current_weight"),
+                    "target_weight": o.get("target_weight"),
+                    "post_weight": o.get("post_weight"),
+                    "within_cost_limit": o.get("within_cost_limit"),
+                }
+                for o in (reb.get("orders") or [])
+            ],
+        }
+    else:
+        sanitized["rebalance_plan"] = reb
+
+    sanitized["portfolio_metrics"] = payload.get("portfolio_metrics")
+    sanitized["decision_gate"] = payload.get("decision_gate")
+    return sanitized
 
 
 def answer_question(
@@ -191,15 +251,19 @@ def answer_question(
     lancedb_path: str | Path | None = None,
     policy_path: str | Path | None = None,
     policy_md_path: str | Path | None = None,
+    objetivo_path: str | Path | None = None,
     contribution_base: float = 0.0,
     target_weights: dict[str, float] | None = None,
     top_k: int = 4,
     light: bool = False,
+    provider: str | None = None,
     embedder: TextEmbedder | None = None,
     llm_client: Any = None,
     record_journal: bool = True,
     as_of: date | None = None,
     decision_config_path: str | Path | None = None,
+    allow_fractional: bool | None = None,
+    contracts_path: str | Path | None = None,
 ) -> AgentResponse:
     """Combina estado determinista (:ro), RAG local y síntesis única vía llm.ask()."""
     load_dotenv()
@@ -210,7 +274,30 @@ def answer_question(
     resolved_market = resolve_market_db_path(market_db)
 
     snapshot = _read_personal_state(resolved_personal)
-    resolved_targets = target_weights or _default_target_weights(policy, snapshot)
+    resolved_targets = target_weights or load_target_portfolio(objetivo_path, policy=policy)
+
+    effective_as_of = as_of or date.today()
+    base_ccy = str(policy.get("moneda_base", "USD")).upper()
+    try:
+        thresholds = load_decision_thresholds(decision_config_path or DEFAULT_DECISION_CONFIG_PATH)
+    except FileNotFoundError:
+        thresholds = {
+            "max_antiguedad_dias": {"precios": 5, "fx": 5, "personal": 35},
+            "calidad_datos": {"max_salto_diario_pct": 0.35, "min_observaciones_metrica": 2},
+        }
+    fx_max_age = int((thresholds.get("max_antiguedad_dias") or {}).get("fx", 5))
+    fx_val_for_plan: float | None = None
+    fx_quality_errors: list[str] = []
+    if base_ccy == "PEN" and resolved_market.is_file():
+        try:
+            fx_val_for_plan, _ = get_usd_per_pen(
+                resolved_market,
+                effective_as_of,
+                max_age_days=fx_max_age,
+            )
+        except (FxUnavailableError, FxStaleError) as exc:
+            fx_val_for_plan = None
+            fx_quality_errors.append(str(exc))
 
     validation: ValidationResult | None = None
     rebalance_plan: RebalancePlan | None = None
@@ -239,6 +326,7 @@ def answer_question(
                 contribution_base=contribution_base,
                 liquidity_base=eff_liq_base,
                 monthly_expense_base=float(liq_info.get("gasto_mensual_promedio_base", 0.0)),
+                fx_pen_usd=fx_val_for_plan,
                 policy=policy,
             )
 
@@ -252,20 +340,11 @@ def answer_question(
         except Exception:
             portfolio_metrics = None
 
-    effective_as_of = as_of or date.today()
     gate_result: DecisionResult | None = None
     plan_hash: str | None = None
     sim_summary: dict[str, Any] | None = None
 
     if snapshot.get("available"):
-        try:
-            thresholds = load_decision_thresholds(decision_config_path or DEFAULT_DECISION_CONFIG_PATH)
-        except FileNotFoundError:
-            thresholds = {
-                "max_antiguedad_dias": {"precios": 5, "fx": 5, "personal": 35},
-                "calidad_datos": {"max_salto_diario_pct": 0.35, "min_observaciones_metrica": 2},
-            }
-
         req_tickers = tuple(
             sorted(
                 {str(t).upper() for t in (resolved_targets or {}).keys()}
@@ -276,7 +355,6 @@ def answer_question(
                 }
             )
         )
-        base_ccy = str(policy.get("moneda_base", "USD")).upper()
         ref_ccys = set(snapshot.get("fx_ref_currencies") or [])
         quality_info = validate_market_data_quality(
             resolved_market,
@@ -324,44 +402,58 @@ def answer_question(
             if rebalance_plan.orders:
                 prices_base_map: dict[str, float] | None = None
                 if resolved_market.is_file():
-                    from src.jobs.run_paper import (
-                        _load_latest_fx_pen_usd,
-                        _load_latest_market_prices,
-                    )
+                    from src.jobs.run_paper import _load_latest_market_prices
 
                     m_px, t_ccys = _load_latest_market_prices(
                         resolved_market, list(req_tickers), as_of=effective_as_of
                     )
                     if m_px:
                         if base_ccy == "PEN":
-                            fx_val, _ = _load_latest_fx_pen_usd(
-                                resolved_market, as_of=effective_as_of
-                            )
-                            if fx_val is not None and fx_val > 0:
+                            if fx_val_for_plan is not None and fx_val_for_plan > 0:
                                 prices_base_map = prices_in_base(
                                     m_px,
-                                    fx_val,
+                                    fx_val_for_plan,
                                     base_currency=base_ccy,
                                     ticker_currencies=t_ccys,
                                 )
                         else:
                             prices_base_map = m_px
-                canonical_orders = canonical_orders_for_hash(
-                    rebalance_plan.orders, prices_base_map
-                )
-                plan_hash = compute_proposal_hash(canonical_orders)
+                if prices_base_map:
+                    contracts = load_contracts_config(contracts_path)
+                    frac_map = (
+                        {o.ticker.upper(): bool(allow_fractional) for o in rebalance_plan.orders}
+                        if allow_fractional is not None
+                        else {
+                            o.ticker.upper(): bool(
+                                contracts.get(o.ticker.upper(), {}).get("allow_fractional", False)
+                            )
+                            for o in rebalance_plan.orders
+                        }
+                    )
+                    canonical_orders = canonical_orders_for_hash(
+                        rebalance_plan.orders,
+                        prices_base_map,
+                        allow_fractional=frac_map,
+                    )
+                    plan_hash = compute_proposal_hash(canonical_orders)
         else:
             max_drift = 0.0
             est_cost_pct = 0.0
 
+        all_quality_errors = tuple(dict.fromkeys([*quality_info["errors"], *fx_quality_errors]))
         simulation_done = False
-        if rebalance_plan is not None and rebalance_plan.orders and resolved_market.is_file() and not quality_info["errors"]:
+        if rebalance_plan is not None and rebalance_plan.orders and resolved_market.is_file() and not all_quality_errors:
             try:
+                cost_cfg = resolve_cost_config(policy)
                 sim_res = simulate_from_market_db(
                     resolved_market,
                     target_weights=resolved_targets,
+                    fees=cost_cfg["fee_pct"],
+                    slippage=cost_cfg["slippage_pct"],
                     policy_path=resolved_policy_path,
                     rebalance_freq="M",
+                    denominate="PEN" if base_ccy == "PEN" else "USD",
+                    fx_spread_pct=cost_cfg["fx_spread_compra_pct"] if base_ccy == "PEN" else 0.0,
                 )
                 simulation_done = True
                 sim_summary = {
@@ -394,7 +486,7 @@ def answer_question(
                 ),
                 simulation_done=simulation_done,
                 projected_liquidity_months=projected_liq_months,
-                data_quality_errors=quality_info["errors"],
+                data_quality_errors=all_quality_errors,
             ),
             policy,
             thresholds,
@@ -449,11 +541,23 @@ def answer_question(
         ),
     }
 
+    effective_provider = llm.infer_provider(
+        provider=provider,
+        light=light,
+        model=None,
+        client=llm_client,
+    )
+    prompt_payload = (
+        deterministic_payload
+        if effective_provider == "ollama"
+        else _sanitize_payload_for_external_llm(deterministic_payload)
+    )
+
     user_prompt = (
         "Consulta del usuario:\n"
         f"{question}\n\n"
         "DETERMINISTIC_STATE (fuente única de cifras exactas):\n"
-        f"{json.dumps(deterministic_payload, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps(prompt_payload, ensure_ascii=False, indent=2)}\n\n"
         "DOCUMENTOS DE REFERENCIA (RAG local):\n"
         f"{_format_rag_context(rag_hits)}\n\n"
         "Redacta una respuesta clara, concisa y accionable en español usando solo "
@@ -465,6 +569,7 @@ def answer_question(
         user_prompt,
         system_prompt=system_prompt,
         light=light,
+        provider=provider,
         purpose="agent_query",
         db_path=journal_db,
         client=llm_client,
@@ -474,7 +579,7 @@ def answer_question(
     if record_journal:
         if validation is not None and validation.alerts:
             log_validator_alerts(journal_db, validation.alerts)
-        model_used = llm.resolve_model_name(light=light)
+        model_used = llm.resolve_model_name(light=light, provider=effective_provider)
         query_id = log_agent_query(
             journal_db,
             question=question,

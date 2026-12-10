@@ -6,13 +6,13 @@ description: Seguir un protocolo fijo antes de recomendar, rebalancear, aportar,
 # Decision Protocol
 
 ## Orden obligatorio
-1. Aplicar `data-quality-gate` (reglas 1 a 5 en `src/engine/decision_gate.py`, incluyendo frescura FX por par requerido).
-2. Calcular liquidez ajustada en `PEN` (efectivo `PEN` al `100%`, ETFs `USD` de liquidez como `IB01` con haircut `10%` -> `90%` vía `compute_effective_liquidity_base`), desviaciones, plan (`optimizer.py`), `validator.py` y simulación pre-orden (`simulator.py` con precios convertidos `USD -> PEN` vía `prices_in_base` antes del `proposal_hash`).
+1. Aplicar `data-quality-gate` (reglas 1 a 5 en `src/engine/decision_gate.py`, incluyendo frescura FX por par requerido y ventana móvil de saltos diarios `ventana_salto_dias`).
+2. Calcular liquidez ajustada en `PEN` (efectivo `PEN` al `100%`, ETFs `USD` de liquidez como `IB01` con haircut `10%` -> `90%` vía `compute_effective_liquidity_base`), desviaciones contra `config/objetivo.yaml`, plan (`optimizer.py` leyendo sección unificada `costos` con `min_fee_usd`), `validator.py` y simulación pre-orden (`simulator.py` con `denominate="PEN"` y spread FX) usando `prices_in_base` (`src/engine/fx.py`) antes del `proposal_hash`.
 3. Evaluar con `src/engine/decision_gate.py` (`evaluate`). Su estado manda; el LLM no lo cambia.
 4. Explicar según el estado:
    - `BLOQUEADO`: listar los motivos y qué dato o job los resuelve. No proponer órdenes.
    - `REPONER_LIQUIDEZ`: proponer reponer la reserva hasta `liquidez_meses_gasto` (`6` meses en `PEN`, con `IB01` al `90%`) sin comprar activos de riesgo. *(Si un aporte nuevo cubre primero el déficit de liquidez y deja liquidez proyectada ≥ `liquidez_meses_gasto`, solo el excedente puede pasar a `PROPONER`.)*
-   - `NO_ACTUAR`: decirlo como resultado válido (incluyendo cuando el ticket en soles aún no alcanza `aporte_minimo_pen: 2500` y conviene acumular para no exceder `costo_operacion_max_pct`).
+   - `NO_ACTUAR`: decirlo como resultado válido (incluyendo cuando el aporte en soles aún no alcanza `aporte_minimo_pen: 2500` o el costo con `min_fee_usd` supera `costo_operacion_max_pct` y conviene acumular).
    - `PROPONER`: presentar la ficha y pedir confirmación explícita ligada al `proposal_hash`.
 5. Registrar en `journal.db` la ficha y la respuesta humana (sellando `fx_snapshot_date` y `fx_pen_usd`), también cuando no se actúa.
 

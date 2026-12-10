@@ -18,7 +18,7 @@ DEFAULT_JOURNAL_DB = "/data/state/journal.db"
 DEFAULT_MONTHLY_TOKEN_BUDGET = 500_000
 DEFAULT_LLM_MODEL = "gemini-3.8-flash"
 DEFAULT_LLM_MODEL_LIGHT = "gemini-3.5-flash-lite"
-DEFAULT_LLM_PROVIDER = "gemini"
+DEFAULT_LLM_PROVIDER = "hybrid"
 SUPPORTED_PROVIDERS = frozenset({"gemini", "ollama", "hybrid"})
 DEFAULT_OLLAMA_BASE_URL = "http://ollama:11434"
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
@@ -366,6 +366,22 @@ def _infer_provider_for_call(
         if hasattr(client, "chat"):
             return "ollama"
     return resolve_provider(None, light=light)
+
+
+def infer_provider(
+    *,
+    provider: str | None = None,
+    light: bool = False,
+    model: str | None = None,
+    client: Any = None,
+) -> str:
+    """Resuelve el backend efectivo ('ollama' o 'gemini') que se usará para una llamada."""
+    return _infer_provider_for_call(
+        provider=provider,
+        light=light,
+        model=model,
+        client=client,
+    )
 
 
 def ask(

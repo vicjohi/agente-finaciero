@@ -4,9 +4,9 @@ Sistema personal de análisis financiero, simulación determinista, RAG local y 
 
 > **Lectura obligatoria antes de tocar código:**
 > 1. `AGENTS.md` (reglas duras del proyecto)
-> 2. `docs/PLAN.md` (arquitectura y fases)
+> 2. `docs/PLAN.md` y [`docs/PLAN_PEN_V2.md`](docs/PLAN_PEN_V2.md) (arquitectura, fases y migración completa a `PEN`)
 > 3. `.agents/skills/*/SKILL.md` (guardrails por dominio; para recomendar u operar, empieza por `decision-protocol`)
-> 4. `config/politica.yaml` y `config/politica_inversion.md` (política financiera vigente)
+> 4. `config/politica.yaml`, `config/politica_inversion.md`, `config/objetivo.yaml` y `config/contratos.yaml` (política financiera vigente)
 
 ---
 
@@ -18,7 +18,8 @@ Sistema personal de análisis financiero, simulación determinista, RAG local y 
 4. **Mínimo privilegio y solo lectura:** los contenedores corren con `USER app` (UID `10001`), `read_only: true`, `tmpfs: [/tmp]` y `cap_drop: [ALL]`. Cualquier caché temporal (`NUMBA_CACHE_DIR`, `yfinance`, archivos temporales de `backup.py`) debe vivir en `/tmp`.
 5. **SQLite compatible con `:ro`:** usar `PRAGMA journal_mode=DELETE;` (nunca `WAL`) en `market.db`, `personal.db` y `journal.db`, y abrir lecturas con `connect_sqlite(..., read_only=True)` (`mode=ro`).
 6. **Paper Trading bloqueado contra dinero real:** `src/broker/ibkr_client.py` exige `TRADING_MODE=paper` (o `IBKR_MODE=paper`) y bloquea puertos de producción (`4001`, `7496`) con `LiveTradingBlockedError`. `paper_executor.py` y `run_paper.py` operan en `--dry-run` por defecto, exigen `decision_gate.can_execute()` (simulación pre-orden + `proposal_hash` confirmado) y solo `executor` (perfil `broker` en `broker_net`) tiene acceso de red a `ib-gateway`.
-7. **Secretos y datos reales intocables:** nunca leer, escribir ni modificar `.env`. Trabajar únicamente con `.env.example` y datos sintéticos en `tests/fixtures/`.
+7. **Secretos y datos reales intocables:** nunca leer, escribir ni modificar `.env`, `.env.llm` ni `.env.broker`. Trabajar únicamente con `.env.example`, `.env.llm.example` (para `agent`), `.env.broker.example` (para `ib-gateway`/`executor`) y datos sintéticos en `tests/fixtures/`. `test` no monta ningún `env_file`.
+8. **ETFs US del laboratorio vs UCITS:** los ETFs domiciliados en EE. UU. usados en el laboratorio (`config/rubros.yaml`) tienen retención de dividendos e implicaciones tributarias distintas a los UCITS de Irlanda; verificar con contador antes de promover alguno a `config/politica.yaml`.
 8. **Sin servicios fuera del plan:** prohibido agregar Redis, servicios administrados de pago o librerías no contempladas en `docs/PLAN.md`. PostgreSQL + TimescaleDB corre solo en Docker propio (perfil `analytics`), sin datos de `personal.db`.
 
 ---
@@ -46,8 +47,10 @@ Lee el `SKILL.md` correspondiente antes de modificar su área:
 
 | Ruta | Responsabilidad |
 | --- | --- |
-| `config/politica.yaml` | Fuente máquina de límites en `PEN` (`moneda_base`, `benchmark_retorno`, `bloques`, `banda_rebalanceo`, `liquidez_meses_gasto`, `liquidez.haircut_etf_usd_pct`, `costo_operacion_max_pct`, `costo_operacion_incluye_fx`, `aporte_minimo_pen`, `fx`, `universo_etfs`) |
-| `config/politica_inversion.md` | Política en texto (`PEN` base, reglas D1–D5) incluida siempre en el *system prompt* (no depende de RAG) |
+| `config/politica.yaml` | Fuente máquina de límites en `PEN` (`moneda_base`, `benchmark_retorno`, `bloques`, `banda_rebalanceo`, `liquidez_meses_gasto`, `liquidez.haircut_etf_usd_pct`, `costo_operacion_max_pct`, `costo_operacion_incluye_fx`, `aporte_minimo_pen`, `costos`, `fx`, `universo_etfs`) |
+| `config/objetivo.yaml` | Cartera objetivo explícita en Nivel 3 (validada contra `politica.yaml` y leída por `orchestrator` y `run_paper`) |
+| `config/contratos.yaml` | Especificación de contratos IBKR (`primaryExchange: LSEETF`, `allow_fractional: false`, `limit_buffer_pct`) |
+| `config/politica_inversion.md` | Política en texto (`PEN` base, reglas D1–D9) incluida siempre en el *system prompt* (no depende de RAG) |
 | `config/mercados.yaml` | Catálogo multi-proveedor (`yfinance`, `stooq`, `BCRP`) de ETFs y pares FX con moneda/escala esperada |
 | `config/decision.yaml` | Umbrales de antigüedad y calidad de datos para el control previo (Nivel 3) |
 | `config/categorias_bancos.yaml` | Reglas deterministas por palabras clave para extractos bancarios de Perú |
@@ -73,7 +76,7 @@ Lee el `SKILL.md` correspondiente antes de modificar su área:
 
 ## 4. Servicios Docker, perfiles y volúmenes (`compose.yaml`)
 
-Todos los servicios heredan `&base` (`read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, `HF_HUB_OFFLINE: '1'`, `env_file: .env` opcional) y utilizan `profiles`:
+Todos los servicios operativos heredan `&base` (`read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, `HF_HUB_OFFLINE: '1'`); las credenciales están aisladas por perfil (`.env.llm` solo en `agent`, `.env.broker` solo en `ib-gateway`/`executor`, y `test` sin ningún `env_file`):
 
 | Servicio | Perfil | Comando por defecto | Montajes y red clave |
 | --- | --- | --- | --- |
@@ -84,13 +87,13 @@ Todos los servicios heredan `&base` (`read_only: true`, `tmpfs: [/tmp]`, `cap_dr
 | `ingest` | `ingest` | `python -m src.jobs.ingest_personal` | `personal_data:/data/personal`, `market_data:ro`, `agent_state:/data/state`, `hf_cache:/hf:ro`, `./inbox:/inbox:ro`, `./config:/app/config:ro` |
 | `agent` | `agent` | `python -m src.agent.main` | `market_data:ro`, `personal_data:ro`, `agent_state`, `hf_cache:ro`, `./config:ro` (sin acceso a `broker_net`) |
 | `executor` | `broker` | `python -m src.jobs.run_paper` | `market_data:ro`, `personal_data:ro`, `agent_state`, `./config:ro`, red interna `broker_net` |
-| `ib-gateway` | `broker` | `ghcr.io/gnzsnz/ib-gateway:stable` (`TRADING_MODE=paper`) | Red interna `broker_net` (`expose: 4004`), sin SQLite |
+| `ib-gateway` | `broker` | `ghcr.io/gnzsnz/ib-gateway:10.30.1s` (`TRADING_MODE=paper`) | Red interna `broker_net` + `egress` (`expose: 4004`), `.env.broker`, sin SQLite |
 | `simulator` | `sim` | `python -m src.engine.simulator` | `market_data:ro`, `personal_data:ro`, `agent_state:ro`, `./config:ro` |
 | `backup` | `backup` | `python -m src.jobs.backup` | `market_data:ro`, `personal_data:ro`, `agent_state:ro`, `./backups:/backups` |
-| `timescaledb` | `analytics` | `timescale/timescaledb:latest-pg16` (`127.0.0.1:5432`) | `timescale_data` |
+| `timescaledb` | `analytics` | `timescale/timescaledb:2.17.2-pg16` (`127.0.0.1:5432`) | `timescale_data` |
 | `analytics-sync` | `analytics` | `python -m src.jobs.sync_timescale` | `market_data:ro`, sin `personal_data` |
 | `watcher` | `always-on` | `python -m src.jobs.watcher` (fase futura) | `market_data:ro`, `personal_data:ro`, `./config:ro` |
-| `ollama` | `local-llm` | `ollama/ollama` (`127.0.0.1:11434`) | `ollama:/root/.ollama` |
+| `ollama` | `local-llm` | `ollama/ollama:0.5.4` (`127.0.0.1:11434`) | `ollama:/root/.ollama` |
 
 ---
 
@@ -122,9 +125,11 @@ docker compose --profile agent run --rm agent python -m src.jobs.ping
 ### Ingesta, mercado, RAG, agente, simulación, paper y respaldos
 
 ```bash
-# Precios históricos y FX hacia market.db (y verificación diaria de frescura)
+# Backfill inicial completo recomendado (>= 168 barras para walk-forward y ventana de 120d)
+docker compose --profile sync run --rm sync python -m src.jobs.sync_market_multi --period max
+# Precios históricos y FX diarios hacia market.db (y verificación diaria de frescura)
 docker compose --profile sync run --rm sync python -m src.jobs.sync_market_multi --period 1mo
-docker compose --profile agent run --rm --no-deps agent python -m src.jobs.data_health
+docker compose --profile agent run --rm --no-deps agent python -m src.jobs.data_health --include-research
 
 # Conversor de extractos bancarios de Perú (bcp|yape|interbank|bbva|generic)
 docker compose --profile convert run --rm convert \

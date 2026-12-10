@@ -257,7 +257,7 @@ def _run_vbt_orders(
     final_val = _to_scalar(pf.final_value(), default=float(initial_cash))
     total_ret = _to_scalar(pf.total_return(), default=0.0)
     max_dd = _to_scalar(pf.max_drawdown(), default=0.0)
-    sharpe = _to_scalar(pf.sharpe_ratio(), default=0.0)
+    sharpe = _to_scalar(pf.sharpe_ratio(year_freq="252 days"), default=0.0)
     orders_count = int(_to_scalar(pf.orders.count(), default=0.0))
 
     fees_paid = 0.0
@@ -802,11 +802,14 @@ def simulate_from_market_db(
     policy_path: str | Path | None = None,
     rebalance_freq: str | None = None,
     denominate: str = "USD",
+    fx_spread_pct: float = 0.0,
 ) -> SimulationResult:
     """Lee precios locales desde market.db en :ro y ejecuta la simulación con vectorbt."""
     norm_denom = str(denominate or "USD").strip().upper()
     if norm_denom not in {"USD", "PEN"}:
         raise ValueError(f"denominate inválido: {denominate!r}. Use 'USD' o 'PEN'.")
+    if fx_spread_pct < 0:
+        raise ValueError("fx_spread_pct debe ser >= 0")
 
     policy = load_policy(policy_path)
     tickers = sorted(
@@ -814,14 +817,16 @@ def simulate_from_market_db(
         | set((_resolve_benchmark_weights(policy, [etf["ticker"] for etf in policy.get("universo_etfs", [])]) or {}).keys())
     )
     prices = load_price_matrix(market_db_path, tickers=tickers)
+    effective_fees = float(fees)
     if norm_denom == "PEN":
         fx_series = _load_fx_pen_usd_series(market_db_path)
         prices = to_base_prices(prices, fx_series)
+        effective_fees += float(fx_spread_pct)
     return simulate_portfolio(
         prices,
         target_weights,
         initial_cash=initial_cash,
-        fees=fees,
+        fees=effective_fees,
         slippage=slippage,
         policy=policy,
         rebalance_freq=rebalance_freq,
