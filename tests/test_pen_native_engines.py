@@ -235,9 +235,11 @@ def test_optimizer_includes_fx_spread_under_pen_policy_fixture() -> None:
 def test_policy_nivel3_d1_d5_alignment() -> None:
     policy = load_policy("config/politica.yaml")
     assert policy["moneda_base"] == "PEN"
-    assert policy["costo_operacion_max_pct"] == pytest.approx(0.005)
+    assert policy["costo_operacion_max_pct"] == pytest.approx(0.0065)
     assert policy["costo_operacion_incluye_fx"] is True
-    assert policy["aporte_minimo_pen"] == 2500
+    assert policy["aporte_minimo_pen"] == 3000
+    assert policy["costos"]["fee_pct"] == pytest.approx(0.0005)
+    assert policy["costos"]["min_fee_usd"] == pytest.approx(1.90)
     assert policy["liquidez_meses_gasto"] == 6
     assert policy["fx"]["fuente_referencia"] == "bcrp_interbancario"
     assert policy["fx"]["spread_compra_pct"] == pytest.approx(0.0035)
@@ -250,8 +252,9 @@ def test_policy_nivel3_d1_d5_alignment() -> None:
     assert "benchmark pasivo 80/20** consolidado y medido en `PEN`" in ips_md
     assert "Moneda base de referencia y consolidación:** `USD`" not in ips_md
     assert "en `USD`:" not in ips_md
-    assert "S/ 2,500" in ips_md
+    assert "S/ 3,000" in ips_md
     assert "0.35%" in ips_md
+    assert "0.65%" in ips_md
     assert "haircut de 10%" in ips_md
 
 

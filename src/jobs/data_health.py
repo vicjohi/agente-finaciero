@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any, Sequence
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import yaml
 
 from src.db.journal import log_data_health_event
 from src.db.schema import connect_sqlite, resolve_market_db_path
+from src.engine.fx import today_lima
 from src.engine.validator import DEFAULT_POLICY_PATH, load_policy
 
 DEFAULT_DECISION_PATH = Path("config/decision.yaml")
 DEFAULT_RUBROS_PATH = Path("config/rubros.yaml")
-DEFAULT_TIMEZONE = "America/Lima"
 
 
 def _load_decision_thresholds(decision_path: str | Path | None = None) -> dict[str, int]:
@@ -67,7 +66,7 @@ def check_data_health(
     ref_date = (
         date.fromisoformat(str(as_of)[:10])
         if as_of
-        else datetime.now(ZoneInfo(DEFAULT_TIMEZONE)).date()
+        else today_lima()
     )
     ref_iso = ref_date.isoformat()
 

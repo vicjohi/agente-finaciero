@@ -12,14 +12,14 @@ description: Seguir un protocolo fijo antes de recomendar, rebalancear, aportar,
 4. Explicar según el estado:
    - `BLOQUEADO`: listar los motivos y qué dato o job los resuelve. No proponer órdenes.
    - `REPONER_LIQUIDEZ`: proponer reponer la reserva hasta `liquidez_meses_gasto` (`6` meses en `PEN`, con `IB01` al `90%`) sin comprar activos de riesgo. *(Si un aporte nuevo cubre primero el déficit de liquidez y deja liquidez proyectada ≥ `liquidez_meses_gasto`, solo el excedente puede pasar a `PROPONER`.)*
-   - `NO_ACTUAR`: decirlo como resultado válido (incluyendo cuando el aporte en soles aún no alcanza `aporte_minimo_pen: 2500` o el costo con `min_fee_usd` supera `costo_operacion_max_pct` y conviene acumular).
+   - `NO_ACTUAR`: decirlo como resultado válido (incluyendo cuando el aporte en soles aún no alcanza `aporte_minimo_pen: 3000` o el costo con `min_fee_usd` supera `costo_operacion_max_pct` y conviene acumular).
    - `PROPONER`: presentar la ficha y pedir confirmación explícita ligada al `proposal_hash`.
 5. Registrar en `journal.db` la ficha y la respuesta humana (sellando `fx_snapshot_date` y `fx_pen_usd`), también cuando no se actúa.
 
 ## Ficha de decisión
 - Fecha de corte y antigüedad de cada fuente (y tipo de cambio `PEN/USD`).
 - Alternativas comparadas en `PEN`, incluida "no hacer nada" y `benchmark_retorno`.
-- Pesos antes y después, costos todo incluido (`costo_operacion_incluye_fx: true`: bróker + slippage + spread FX `0.35%` ≤ `0.50%`, ticket mínimo `S/ 2,500` por orden) y drawdown (cifras de Python).
+- Pesos antes y después, costos todo incluido (`costo_operacion_incluye_fx: true`: bróker IBKR Tiered `0.05%` mín. `US$ 1.90` + slippage `0.05%` + spread FX `0.35%` ≤ `0.65%`, ticket mínimo `S/ 3,000` por orden) y drawdown (cifras de Python).
 - Tesis, principal argumento en contra y condición que la invalidaría.
 - Fecha de revisión: proceso a 30/90 días, resultado a 12 meses o más.
 - `proposal_hash` de las órdenes que se confirman.

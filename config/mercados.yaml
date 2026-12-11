@@ -1,284 +1,318 @@
 # Configuración multi-proveedor de datos de mercado gratuitos (precios ETFs y FX).
-# Separa símbolos por proveedor y define escala/moneda esperada para evitar errores GBp/USD.
-schema_version: 1
+# Separa símbolos por proveedor y define bolsa/escala/moneda esperada.
+schema_version: 2
 divergence_threshold_pct: 0.02
 
 etfs:
   # --- Bloque Política (12 ETFs UCITS LSE en USD) ---
   VWRA:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: VWRA.L
-      - provider: stooq
-        symbol: vwra.uk
+      - provider: eodhd
+        symbol: VWRA.LSE
   IWDA:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: IWDA.L
-      - provider: stooq
-        symbol: iwda.uk
+      - provider: eodhd
+        symbol: IWDA.LSE
   CSPX:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: CSPX.L
-      - provider: stooq
-        symbol: cspx.uk
+      - provider: eodhd
+        symbol: CSPX.LSE
   EIMI:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: EIMI.L
-      - provider: stooq
-        symbol: eimi.uk
+      - provider: eodhd
+        symbol: EIMI.LSE
   EXUS:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: EXUS.L
-      - provider: stooq
-        symbol: exus.uk
+      - provider: eodhd
+        symbol: EXUS.LSE
   AGGU:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: AGGU.L
-      - provider: stooq
-        symbol: aggu.uk
+      - provider: eodhd
+        symbol: AGGU.LSE
   IBTA:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: IBTA.L
-      - provider: stooq
-        symbol: ibta.uk
+      - provider: eodhd
+        symbol: IBTA.LSE
   IB01:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: IB01.L
-      - provider: stooq
-        symbol: ib01.uk
+      - provider: eodhd
+        symbol: IB01.LSE
   DTLA:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: DTLA.L
-      - provider: stooq
-        symbol: dtla.uk
+      - provider: eodhd
+        symbol: DTLA.LSE
   LQDA:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: LQDA.L
-      - provider: stooq
-        symbol: lqda.uk
+      - provider: eodhd
+        symbol: LQDA.LSE
   IUIT:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: IUIT.L
-      - provider: stooq
-        symbol: iuit.uk
+      - provider: eodhd
+        symbol: IUIT.LSE
   IGLN:
+    exchange: LSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: IGLN.L
-      - provider: stooq
-        symbol: igln.uk
+      - provider: eodhd
+        symbol: IGLN.LSE
 
   # --- Bloque Investigación Multi-Rubro (22 ETFs US en USD) ---
   SMH:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: SMH
-      - provider: stooq
-        symbol: smh.us
+      - provider: twelvedata
+        symbol: SMH
   QQQM:
+    exchange: NASDAQ
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: QQQM
-      - provider: stooq
-        symbol: qqqm.us
+      - provider: twelvedata
+        symbol: QQQM
   XLK:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: XLK
-      - provider: stooq
-        symbol: xlk.us
+      - provider: twelvedata
+        symbol: XLK
   COPX:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: COPX
-      - provider: stooq
-        symbol: copx.us
+      - provider: twelvedata
+        symbol: COPX
   PICK:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: PICK
-      - provider: stooq
-        symbol: pick.us
+      - provider: twelvedata
+        symbol: PICK
   GDX:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: GDX
-      - provider: stooq
-        symbol: gdx.us
+      - provider: twelvedata
+        symbol: GDX
   XLE:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: XLE
-      - provider: stooq
-        symbol: xle.us
+      - provider: twelvedata
+        symbol: XLE
   ICLN:
+    exchange: NASDAQ
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: ICLN
-      - provider: stooq
-        symbol: icln.us
+      - provider: twelvedata
+        symbol: ICLN
   TAN:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: TAN
-      - provider: stooq
-        symbol: tan.us
+      - provider: twelvedata
+        symbol: TAN
   URA:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: URA
-      - provider: stooq
-        symbol: ura.us
+      - provider: twelvedata
+        symbol: URA
   MOO:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: MOO
-      - provider: stooq
-        symbol: moo.us
+      - provider: twelvedata
+        symbol: MOO
   DBA:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: DBA
-      - provider: stooq
-        symbol: dba.us
+      - provider: twelvedata
+        symbol: DBA
   VEGI:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: VEGI
-      - provider: stooq
-        symbol: vegi.us
+      - provider: twelvedata
+        symbol: VEGI
   XLV:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: XLV
-      - provider: stooq
-        symbol: xlv.us
+      - provider: twelvedata
+        symbol: XLV
   IBB:
+    exchange: NASDAQ
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: IBB
-      - provider: stooq
-        symbol: ibb.us
+      - provider: twelvedata
+        symbol: IBB
   IXJ:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: IXJ
-      - provider: stooq
-        symbol: ixj.us
+      - provider: twelvedata
+        symbol: IXJ
   XLF:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: XLF
-      - provider: stooq
-        symbol: xlf.us
+      - provider: twelvedata
+        symbol: XLF
   KRE:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: KRE
-      - provider: stooq
-        symbol: kre.us
+      - provider: twelvedata
+        symbol: KRE
   EUFN:
+    exchange: NASDAQ
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: EUFN
-      - provider: stooq
-        symbol: eufn.us
+      - provider: twelvedata
+        symbol: EUFN
   ITA:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: ITA
-      - provider: stooq
-        symbol: ita.us
+      - provider: twelvedata
+        symbol: ITA
   XLI:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: XLI
-      - provider: stooq
-        symbol: xli.us
+      - provider: twelvedata
+        symbol: XLI
   PAVE:
+    exchange: NYSE
     currency: USD
     scale: 1.0
     sources:
       - provider: yfinance
         symbol: PAVE
-      - provider: stooq
-        symbol: pave.us
+      - provider: twelvedata
+        symbol: PAVE
 
 fx:
   PEN/USD:
@@ -296,9 +330,6 @@ fx:
       - provider: yfinance
         symbol: USDPEN=X
         invert: true
-      - provider: stooq
-        symbol: usdpen
-        invert: true
   EUR/USD:
     base_currency: EUR
     quote_currency: USD
@@ -306,6 +337,6 @@ fx:
       - provider: yfinance
         symbol: EURUSD=X
         invert: false
-      - provider: stooq
-        symbol: eurusd
+      - provider: twelvedata
+        symbol: EUR/USD
         invert: false

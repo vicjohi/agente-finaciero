@@ -97,6 +97,7 @@ def upsert_prices(
             volume = float(row.get("volume", 0.0))
             currency = str(row.get("currency", "USD")).upper()
             source = str(row.get("source", "yfinance"))
+            fetched_at = str(row.get("fetched_at") or datetime.now(timezone.utc).isoformat())
 
             existed = conn.execute(
                 "SELECT 1 FROM prices_daily WHERE ticker = ? AND date = ?",
@@ -106,9 +107,9 @@ def upsert_prices(
             conn.execute(
                 """
                 INSERT INTO prices_daily (
-                    ticker, date, open, high, low, close, adj_close, volume, currency, source
+                    ticker, date, open, high, low, close, adj_close, volume, currency, source, fetched_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ticker, date) DO UPDATE SET
                     open = excluded.open,
                     high = excluded.high,
@@ -117,7 +118,8 @@ def upsert_prices(
                     adj_close = excluded.adj_close,
                     volume = excluded.volume,
                     currency = excluded.currency,
-                    source = excluded.source
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at
                 """,
                 (
                     ticker,
@@ -130,6 +132,7 @@ def upsert_prices(
                     volume,
                     currency,
                     source,
+                    fetched_at,
                 ),
             )
             if existed:
@@ -158,6 +161,7 @@ def upsert_fx_rates(
             date_str = str(row["date"])[:10]
             rate = float(row["rate"])
             source = str(row.get("source", "yfinance"))
+            fetched_at = str(row.get("fetched_at") or datetime.now(timezone.utc).isoformat())
 
             existed = conn.execute(
                 """
@@ -169,13 +173,14 @@ def upsert_fx_rates(
 
             conn.execute(
                 """
-                INSERT INTO fx_rates (base_currency, quote_currency, date, rate, source)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO fx_rates (base_currency, quote_currency, date, rate, source, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(base_currency, quote_currency, date) DO UPDATE SET
                     rate = excluded.rate,
-                    source = excluded.source
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at
                 """,
-                (base_ccy, quote_ccy, date_str, rate, source),
+                (base_ccy, quote_ccy, date_str, rate, source, fetched_at),
             )
             if existed:
                 updated += 1
@@ -204,12 +209,17 @@ def _fetch_history_with_retries(
     *,
     max_retries: int = DEFAULT_MAX_RETRIES,
     base_backoff: float = 1.5,
+    auto_adjust: bool = True,
 ) -> pd.DataFrame | None:
     """Descarga el historial de un símbolo con reintentos exponenciales ante errores."""
     last_exc: Exception | None = None
     for attempt in range(max_retries):
         try:
-            hist = yf_module.Ticker(symbol).history(period=period)
+            ticker_obj = yf_module.Ticker(symbol)
+            try:
+                hist = ticker_obj.history(period=period, auto_adjust=auto_adjust)
+            except TypeError:
+                hist = ticker_obj.history(period=period)
             if hist is not None and not hist.empty:
                 return hist
             return None

@@ -185,6 +185,20 @@ class IBKRGatewayClient:
             order.currency.strip().upper(),
             **stock_kwargs,
         )
+        if hasattr(self._ib, "qualifyContracts"):
+            qualified = self._ib.qualifyContracts(contract)
+            if not qualified or len(qualified) != 1:
+                raise ValueError(
+                    f"No se pudo calificar de forma única el contrato {order.ticker} "
+                    f"({order.exchange}/{order.primary_exchange}/{order.currency})."
+                )
+            con_id = getattr(qualified[0], "conId", None)
+            if not con_id:
+                raise ValueError(
+                    f"Contrato calificado sin conId válido para {order.ticker}."
+                )
+            contract = qualified[0]
+
         if order.order_type.upper() == "LMT" and order.limit_price is not None:
             ib_order = LimitOrder(action, float(order.quantity), float(order.limit_price))
         else:
@@ -208,3 +222,69 @@ class IBKRGatewayClient:
             status=status,
             message="Orden enviada a ib-gateway en modo paper.",
         )
+
+    def verify_contracts(
+        self,
+        contracts_config: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Califica contratos de config/contratos.yaml en modo paper sin enviar órdenes."""
+        assert_paper_trading_mode(self.trading_mode, self.port)
+        if self._ib is None or not self._ib.isConnected():
+            raise RuntimeError("Cliente IBKR no conectado; llama a connect() antes de verify_contracts().")
+
+        from ib_async import Stock
+
+        results: list[dict[str, Any]] = []
+        for raw_ticker, meta in sorted(contracts_config.items()):
+            ticker = str(raw_ticker).strip().upper()
+            exchange = str(meta.get("exchange") or "SMART").strip().upper()
+            currency = str(meta.get("currency") or "USD").strip().upper()
+            primary_exch = str(meta.get("primaryExchange") or "").strip()
+            kwargs: dict[str, Any] = {}
+            if primary_exch:
+                kwargs["primaryExchange"] = primary_exch
+            contract = Stock(ticker, exchange, currency, **kwargs)
+            try:
+                qualified = (
+                    self._ib.qualifyContracts(contract)
+                    if hasattr(self._ib, "qualifyContracts")
+                    else [contract]
+                )
+                if not qualified or len(qualified) != 1 or not getattr(qualified[0], "conId", None):
+                    results.append(
+                        {
+                            "ticker": ticker,
+                            "exchange": exchange,
+                            "primaryExchange": primary_exch,
+                            "currency": currency,
+                            "conId": None,
+                            "ok": False,
+                            "error": "Contrato no resuelto o ambiguo",
+                        }
+                    )
+                else:
+                    q = qualified[0]
+                    results.append(
+                        {
+                            "ticker": ticker,
+                            "exchange": exchange,
+                            "primaryExchange": getattr(q, "primaryExchange", primary_exch),
+                            "currency": getattr(q, "currency", currency),
+                            "conId": int(getattr(q, "conId", 0) or 0),
+                            "ok": True,
+                            "error": "",
+                        }
+                    )
+            except Exception as exc:
+                results.append(
+                    {
+                        "ticker": ticker,
+                        "exchange": exchange,
+                        "primaryExchange": primary_exch,
+                        "currency": currency,
+                        "conId": None,
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+        return results

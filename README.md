@@ -4,7 +4,7 @@ Sistema personal de análisis financiero, simulación determinista, RAG local y 
 
 > **Lectura obligatoria antes de tocar código:**
 > 1. `AGENTS.md` (reglas duras del proyecto)
-> 2. [`docs/PLAN.md`](docs/PLAN.md) (plan maestro unificado: arquitectura, migración a `PEN`, gobernanza D1–D9 y hoja de ruta Fases 5–7)
+> 2. [`docs/PLAN.md`](docs/PLAN.md) (plan maestro unificado: arquitectura, migración a `PEN`, gobernanza D1–D10 y hoja de ruta Fases 5–7)
 > 3. `.agents/skills/*/SKILL.md` (guardrails por dominio; para recomendar u operar, empieza por `decision-protocol`)
 > 4. `config/politica.yaml`, `config/politica_inversion.md`, `config/objetivo.yaml` y `config/contratos.yaml` (política financiera vigente)
 
@@ -82,7 +82,7 @@ Todos los servicios operativos heredan `&base` (`read_only: true`, `tmpfs: [/tmp
 | --- | --- | --- | --- |
 | `test` | `test` | `python -m pytest -q -o cache_dir=/tmp/.pytest_cache` | Ningún volumen persistente |
 | `fetch-models` | `setup` | `python -m src.jobs.fetch_models` (`HF_HUB_OFFLINE: '0'`) | `hf_cache:/hf` |
-| `sync` | `sync` | `python -m src.jobs.sync_market` | `market_data:/data/market`, `./config:/app/config:ro` (soporta también `src.jobs.sync_market_multi`) |
+| `sync` | `sync` | `python -m src.jobs.sync_market_multi --period 5d` | `market_data:/data/market`, `./config:/app/config:ro` |
 | `convert` | `convert` | `python -m src.jobs.convert_bank_csv` | `./inbox:/inbox`, `./config:/app/config:ro` (sin DBs) |
 | `ingest` | `ingest` | `python -m src.jobs.ingest_personal` | `personal_data:/data/personal`, `market_data:ro`, `agent_state:/data/state`, `hf_cache:/hf:ro`, `./inbox:/inbox:ro`, `./config:/app/config:ro` |
 | `agent` | `agent` | `python -m src.agent.main` | `market_data:ro`, `personal_data:ro`, `agent_state`, `hf_cache:ro`, `./config:ro` (sin acceso a `broker_net`) |
@@ -92,7 +92,7 @@ Todos los servicios operativos heredan `&base` (`read_only: true`, `tmpfs: [/tmp
 | `backup` | `backup` | `python -m src.jobs.backup` | `market_data:ro`, `personal_data:ro`, `agent_state:ro`, `./backups:/backups` |
 | `timescaledb` | `analytics` | `timescale/timescaledb:2.17.2-pg16` (`127.0.0.1:5432`) | `timescale_data` |
 | `analytics-sync` | `analytics` | `python -m src.jobs.sync_timescale` | `market_data:ro`, sin `personal_data` |
-| `watcher` | `always-on` | `python -m src.jobs.watcher` (fase futura) | `market_data:ro`, `personal_data:ro`, `./config:ro` |
+| `watcher` | `always-on` | `python -m src.jobs.watcher` | `market_data:ro`, `personal_data:ro`, `./config:ro` |
 | `ollama` | `local-llm` | `ollama/ollama:0.5.4` (`127.0.0.1:11434`) | `ollama:/root/.ollama` |
 
 ---

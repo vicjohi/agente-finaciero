@@ -16,6 +16,7 @@ from src.broker.ibkr_client import (
     load_contracts_config,
 )
 from src.db.journal import (
+    has_executed_proposal_hash,
     log_decision,
     log_paper_order,
     log_validator_alerts,
@@ -35,6 +36,9 @@ from src.engine.validator import (
     load_policy,
     validate_portfolio,
 )
+
+
+REJECTED_BROKER_STATUSES = frozenset({"Cancelled", "ApiCancelled", "Inactive", "Rejected"})
 
 
 @dataclass(frozen=True)
@@ -246,6 +250,7 @@ def execute_rebalance_plan(
                 estimated_cost_base=order.estimated_cost_base,
                 amount_usd=_order_usd(order),
                 fx_pen_usd=fx_pen_usd,
+                proposal_hash=plan_hash,
                 status="blocked_policy",
                 reason=reason,
                 decision_id=decision_id,
@@ -368,6 +373,7 @@ def execute_rebalance_plan(
                 estimated_cost_base=order.estimated_cost_base,
                 amount_usd=_order_usd(order),
                 fx_pen_usd=fx_pen_usd,
+                proposal_hash=plan_hash,
                 status="dry_run",
                 reason="Simulación local sin envío al bróker (--dry-run).",
                 decision_id=decision_id,
@@ -431,6 +437,7 @@ def execute_rebalance_plan(
                 estimated_cost_base=order.estimated_cost_base,
                 amount_usd=_order_usd(order),
                 fx_pen_usd=fx_pen_usd,
+                proposal_hash=plan_hash,
                 status="blocked_gate",
                 reason=reason,
                 decision_id=decision_id,
@@ -449,6 +456,64 @@ def execute_rebalance_plan(
             submitted_orders=[],
             recorded_order_ids=recorded_ids,
             decision_status=gate_status or BLOQUEADO,
+            proposal_hash=plan_hash,
+            simulation_summary=simulation_summary,
+            residual_cash_base=total_residual_base,
+        )
+
+    # 4c. Protección idempotente contra doble ejecución del mismo proposal_hash.
+    if plan_hash and has_executed_proposal_hash(journal_db, plan_hash):
+        dup_reason = (
+            f"Ejecución bloqueada: el proposal_hash '{plan_hash}' ya fue ejecutado previamente "
+            "en journal.db (protección contra órdenes duplicadas)."
+        )
+        decision_id = log_decision(
+            journal_db,
+            action="REBALANCE_PAPER",
+            ticker=",".join(o.ticker for o in plan.orders),
+            rationale=dup_reason,
+            status="blocked_duplicate",
+            metrics={
+                "dry_run": False,
+                "mode": resolved_mode,
+                "orders_count": len(plan.orders),
+                "decision_status": "DUPLICATE",
+                "proposal_hash": plan_hash,
+                **fx_meta,
+            },
+        )
+        for order in plan.orders:
+            qty, _ = qty_and_res_by_ticker[(order.ticker.upper(), order.action.upper())]
+            oid = log_paper_order(
+                journal_db,
+                mode=resolved_mode,
+                dry_run=False,
+                ticker=order.ticker,
+                bloque=order.bloque,
+                action=order.action,
+                quantity=qty,
+                amount_base=order.amount_base,
+                estimated_cost_base=order.estimated_cost_base,
+                amount_usd=_order_usd(order),
+                fx_pen_usd=fx_pen_usd,
+                proposal_hash=plan_hash,
+                status="blocked_duplicate",
+                reason=dup_reason,
+                decision_id=decision_id,
+            )
+            recorded_ids.append(oid)
+        return PaperExecutionResult(
+            approved=False,
+            executed=False,
+            blocked=True,
+            dry_run=False,
+            trading_mode=resolved_mode,
+            reason=dup_reason,
+            decision_id=decision_id,
+            validation=validation,
+            submitted_orders=[],
+            recorded_order_ids=recorded_ids,
+            decision_status="DUPLICATE",
             proposal_hash=plan_hash,
             simulation_summary=simulation_summary,
             residual_cash_base=total_residual_base,
@@ -522,16 +587,46 @@ def execute_rebalance_plan(
     finally:
         active_client.disconnect()
 
+    accepted_acks = [a for a in submitted_acks if a.status not in REJECTED_BROKER_STATUSES]
+    rejected_acks = [a for a in submitted_acks if a.status in REJECTED_BROKER_STATUSES]
+    if accepted_acks and rejected_acks:
+        dec_status = "partial_paper"
+        exec_ok = True
+        app_ok = True
+        blocked_flag = False
+        rejected_desc = ", ".join(f"{a.ticker}:{a.status}" for a in rejected_acks)
+        exec_reason = (
+            f"Ejecución parcial en paper: aceptadas={len(accepted_acks)}, "
+            f"rechazadas={rejected_desc}."
+        )
+    elif not accepted_acks:
+        dec_status = "rejected_broker"
+        exec_ok = False
+        app_ok = False
+        blocked_flag = True
+        rejected_desc = ", ".join(f"{a.ticker}:{a.status}" for a in rejected_acks)
+        exec_reason = (
+            f"Órdenes rechazadas por el bróker en modo paper ({rejected_desc})."
+        )
+    else:
+        dec_status = "executed_paper"
+        exec_ok = True
+        app_ok = True
+        blocked_flag = False
+        exec_reason = "Órdenes enviadas al gateway en modo paper y registradas en journal.db."
+
     decision_id = log_decision(
         journal_db,
         action="REBALANCE_PAPER",
         ticker=",".join(o.ticker for o in plan.orders),
-        rationale=rationale,
-        status="executed_paper",
+        rationale=exec_reason if not exec_ok or rejected_acks else rationale,
+        status=dec_status,
         metrics={
             "dry_run": False,
             "mode": resolved_mode,
             "orders_count": len(submitted_acks),
+            "accepted_count": len(accepted_acks),
+            "rejected_count": len(rejected_acks),
             "total_estimated_cost_base": plan.total_estimated_cost_base,
             "residual_cash_base": total_residual_base,
             "decision_status": gate_status,
@@ -554,6 +649,7 @@ def execute_rebalance_plan(
             estimated_cost_base=order.estimated_cost_base,
             amount_usd=_order_usd(order),
             fx_pen_usd=fx_pen_usd,
+            proposal_hash=plan_hash,
             broker_order_id=ack.broker_order_id,
             status=ack.status,
             reason=ack.message or rationale,
@@ -562,12 +658,12 @@ def execute_rebalance_plan(
         recorded_ids.append(oid)
 
     return PaperExecutionResult(
-        approved=True,
-        executed=True,
-        blocked=False,
+        approved=app_ok,
+        executed=exec_ok,
+        blocked=blocked_flag,
         dry_run=False,
         trading_mode=resolved_mode,
-        reason="Órdenes enviadas al gateway en modo paper y registradas en journal.db.",
+        reason=exec_reason,
         decision_id=decision_id,
         validation=validation,
         submitted_orders=submitted_acks,

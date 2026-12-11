@@ -33,10 +33,10 @@ Las evaluaciones de resultado financiero se realizan únicamente en ventanas de 
 El éxito operativo del sistema se mide primero por disciplina de proceso (evaluada a 30 y 90 días):
 
 1. **Tasa de ahorro mensual:** mantener un ahorro sistemático mínimo objetivo (ej. ≥ 20% del ingreso neto mensual en `PEN`) antes de destinar excedentes a satélites.
-2. **Adherencia a aportes periódicos:** acumular aportes en `PEN` sin intentar *market timing* hasta alcanzar el mínimo operativo de `S/ 2,500` por orden cuando fraccionar tickets menores exceda el tope de costo.
+2. **Adherencia a aportes periódicos:** acumular aportes en `PEN` sin intentar *market timing* hasta alcanzar el mínimo operativo de `S/ 3,000` por orden cuando fraccionar tickets menores exceda el tope de costo (`D10`).
 3. **Baja rotación y cero operaciones impulsivas:** limitar las operaciones discrecionales fuera del plan; toda orden debe tener tesis registrada en `journal.db` antes de ejecutarse.
 4. **Cumplimiento estricto de bandas:** no rebalancear dentro de la banda de tolerancia (±5%) para evitar costos e impuestos innecesarios.
-5. **Control de costos todo incluido (`costo_operacion_incluye_fx: true`):** mantener el TER ponderado de la cartera por debajo de `0.25%` anual y el costo total por operación (comisión de bróker + slippage + spread cambiario `PEN/USD` real de `0.35%`) por debajo de `0.50%`.
+5. **Control de costos todo incluido (`costo_operacion_incluye_fx: true`, `D10`):** mantener el TER ponderado de la cartera por debajo de `0.25%` anual y el costo total por operación (tarifa IBKR LSE USD **Tiered**: `0.05%` con mínimo `~US$ 1.90` incl. tasas de bolsa + slippage `0.05%` + spread cambiario `PEN/USD` real de `0.35%`) por debajo de `0.65%`.
 6. **Revisión del diario de decisiones:** revisar mensualmente calidad del proceso (30/90 días) y anualmente resultados en `PEN` frente al benchmark (12+ meses).
 
 ---
@@ -68,11 +68,11 @@ El éxito operativo del sistema se mide primero por disciplina de proceso (evalu
 
 - **Banda de rebalanceo:** **±5%** (`banda_rebalanceo: 0.05`) sobre el peso objetivo de cada bloque o posición objetivo.
 - **Prioridad de aportes nuevos:** ante una desviación que rompa la banda, se prioriza dirigir **aportes nuevos** hacia los activos subponderados sin vender posiciones existentes, minimizando comisiones, spread cambiario e impacto fiscal.
-- **Regla de acumulación de ticket mínimo (`aporte_minimo_pen: 2500`, `D9`):** con spread cambiario `PEN/USD` de `0.35%`, slippage de `0.05%` y mínimo operativo por orden de bróker (`US$ 1.00`, sección `costos` en `config/politica.yaml`), los aportes en soles menores a `S/ 2,500` (o cuyo costo con mínimo supere `0.50%`) quedan en `NO_ACTUAR` y se acumulan en caja `PEN` remunerada para concentrarse en 1 ETF núcleo por orden y rotar un satélite por trimestre dentro de la banda `±5%`.
+- **Regla de acumulación y concentración de ticket mínimo (`aporte_minimo_pen: 3000`, `D9`/`D10`):** con spread cambiario `PEN/USD` de `0.35%`, slippage de `0.05%` y comisión mínima real IBKR LSE USD **Tiered** (`US$ 1.90` incl. tasas de bolsa, sección `costos` en `config/politica.yaml`), los aportes en soles menores a `S/ 3,000` (o cuyo costo con mínimo supere `0.65%`) quedan en `NO_ACTUAR` y se acumulan en caja `PEN` remunerada; al superar el mínimo, el optimizador concentra la orden en 1 ETF por déficit dentro del tope `0.65%` y rota satélites dentro de la banda `±5%`.
 - **Venta solo por exceso severo o cambio estructural:** solo se venden posiciones si el aporte nuevo no alcanza para corregir una ruptura sostenida de banda o un límite máximo de política.
-- **Límites de costo (`D8`):**
+- **Límites de costo (`D8` / `D10`):**
   - TER máximo por ETF: **0.25%** (`ter_max: 0.0025`).
-  - Costo máximo estimado por operación todo incluido (`costo_operacion_incluye_fx: true`): **0.50%** (`costo_operacion_max_pct: 0.005`), sumando `costos.fee_pct` (`0.10%`, con mínimo `costos.min_fee_usd: 1.00`), `costos.slippage_pct` (`0.05%`) y spread cambiario real de **0.35%** (`fx.spread_compra_pct: 0.0035`, `fx.spread_venta_pct: 0.0035`).
+  - Costo máximo estimado por operación todo incluido (`costo_operacion_incluye_fx: true`): **0.65%** (`costo_operacion_max_pct: 0.0065`), sumando `costos.fee_pct` (`0.05%` Tiered, con mínimo `costos.min_fee_usd: 1.90`), `costos.slippage_pct` (`0.05%`) y spread cambiario real de **0.35%** (`fx.spread_compra_pct: 0.0035`, `fx.spread_venta_pct: 0.0035`).
 
 ---
 
@@ -99,7 +99,7 @@ Preferencia por ETFs domiciliados en Irlanda (UCITS) y de acumulación (`Acc`) c
 
 ## 8. Reglas fiscales y vigencia
 
-- **Vigencia de esta versión:** `2026-12-09` (revisión anual obligatoria o ante cambio material de ingresos, residencia fiscal o situación familiar; aprobada con decisiones Nivel 3 D1–D5).
+- **Vigencia de esta versión:** `2026-12-10` (revisión anual obligatoria o ante cambio material de ingresos, residencia fiscal o situación familiar; aprobada con decisiones Nivel 3 D1–D10).
 - **Criterios generales (verificar con contador local):**
   - Preferir ETFs UCITS domiciliados en Irlanda de acumulación para evitar retenciones del 30% sobre dividendos de EE. UU. y reducir eventos tributarios recurrentes.
   - Registrar fecha, monto, tipo de cambio y costo base en `PEN` de cada operación en `personal.db` para trazabilidad tributaria en Perú.

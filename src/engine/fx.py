@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from src.db.schema import connect_sqlite
 
@@ -19,6 +20,14 @@ class FxUnavailableError(RuntimeError):
 
 class FxStaleError(RuntimeError):
     """El último tipo de cambio disponible supera la antigüedad máxima permitida."""
+
+
+def today_lima(tz_name: str | None = None) -> date:
+    """Devuelve la fecha calendario actual en America/Lima (o TZ configurada)."""
+    import os
+
+    resolved_tz = (tz_name or os.getenv("TZ") or "America/Lima").strip() or "America/Lima"
+    return datetime.now(ZoneInfo(resolved_tz)).date()
 
 
 def _to_date(raw: str | date | datetime) -> date:

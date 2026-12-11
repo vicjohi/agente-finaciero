@@ -16,14 +16,14 @@ bloques:
 banda_rebalanceo: 0.05
 liquidez_meses_gasto: 6
 ter_max: 0.0025
-costo_operacion_max_pct: 0.005
+costo_operacion_max_pct: 0.0065
 costo_operacion_incluye_fx: true
-aporte_minimo_pen: 2500
+aporte_minimo_pen: 3000
 
 costos:
-  fee_pct: 0.001
+  fee_pct: 0.0005
   slippage_pct: 0.0005
-  min_fee_usd: 1.0
+  min_fee_usd: 1.90
 
 fx:
   fuente_referencia: bcrp_interbancario
@@ -35,7 +35,7 @@ liquidez:
   haircut_etf_usd_pct: 0.10
 
 vigencia:
-  desde: "2026-12-09"
+  desde: "2026-12-10"
   revisar_cada_meses: 12
 
 universo_etfs:

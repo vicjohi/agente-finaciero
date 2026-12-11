@@ -137,6 +137,20 @@ def load_price_matrix(
     return matrix
 
 
+def _order_cost_pct_for_amount(
+    amount: float,
+    *,
+    resolved_fee_pct: float,
+    min_fee_base: float,
+    resolved_slippage_pct: float,
+    fx_spread: float,
+) -> float:
+    if amount <= 0:
+        return 0.0
+    broker_fee_base = max(amount * resolved_fee_pct, min_fee_base)
+    return (broker_fee_base / amount) + resolved_slippage_pct + fx_spread
+
+
 def compute_rebalance_plan(
     *,
     positions_base: dict[str, float],
@@ -150,6 +164,7 @@ def compute_rebalance_plan(
     min_fee_usd: float | None = None,
     fx_pen_usd: float | None = None,
     allow_sells: bool = True,
+    concentrate_orders: bool = True,
     policy: dict[str, Any] | None = None,
     policy_path: str | Path | None = None,
 ) -> RebalancePlan:
@@ -238,19 +253,83 @@ def compute_rebalance_plan(
         needs_rebalance = breached or investable_contribution > _EPSILON
         total_post_target = total_current + investable_contribution
 
-        # 2. Priorizar compras con aportes nuevos hacia activos subponderados.
+        # 2. Priorizar compras con aportes nuevos hacia activos subponderados
+        # (concentrando en los de mayor déficit cuando el mínimo de bróker excedería el tope).
+        concentrated_buy = False
         buy_gaps = {
             t: max(0.0, norm_targets[t] * total_post_target - pos[t]) for t in all_tickers
         }
         total_buy_gap = sum(buy_gaps.values())
 
+        def _allocate_subset(subset: list[str], total_gap: float) -> dict[str, float]:
+            return {t: investable_contribution * (buy_gaps[t] / total_gap) for t in subset}
+
         if investable_contribution > _EPSILON and total_buy_gap > _EPSILON:
-            for t in all_tickers:
-                if buy_gaps[t] > 0:
-                    deltas[t] += investable_contribution * (buy_gaps[t] / total_buy_gap)
+            candidates = [t for t in all_tickers if buy_gaps[t] > _EPSILON]
+            chosen_alloc = _allocate_subset(candidates, total_buy_gap)
+            exceeds_cap = any(
+                _order_cost_pct_for_amount(
+                    amt,
+                    resolved_fee_pct=resolved_fee_pct,
+                    min_fee_base=min_fee_base,
+                    resolved_slippage_pct=resolved_slippage_pct,
+                    fx_spread=buy_fx_spread,
+                )
+                > max_cost_pct + _EPSILON
+                for amt in chosen_alloc.values()
+            )
+            if concentrate_orders and exceeds_cap and len(candidates) > 1:
+                ranked = sorted(candidates, key=lambda t: (-buy_gaps[t], t))
+                best_alloc = _allocate_subset([ranked[0]], buy_gaps[ranked[0]])
+                for k in range(len(ranked), 0, -1):
+                    subset = ranked[:k]
+                    sub_gap = sum(buy_gaps[t] for t in subset)
+                    if sub_gap <= _EPSILON:
+                        continue
+                    trial = _allocate_subset(subset, sub_gap)
+                    if all(
+                        _order_cost_pct_for_amount(
+                            amt,
+                            resolved_fee_pct=resolved_fee_pct,
+                            min_fee_base=min_fee_base,
+                            resolved_slippage_pct=resolved_slippage_pct,
+                            fx_spread=buy_fx_spread,
+                        )
+                        <= max_cost_pct + _EPSILON
+                        for amt in trial.values()
+                    ):
+                        best_alloc = trial
+                        break
+                chosen_alloc = best_alloc
+                if len(chosen_alloc) < len(candidates):
+                    concentrated_buy = True
+            for t, amt in chosen_alloc.items():
+                deltas[t] += amt
         elif investable_contribution > _EPSILON:
-            for t in all_tickers:
-                deltas[t] += investable_contribution * norm_targets[t]
+            candidates = [t for t in all_tickers if norm_targets[t] > _EPSILON]
+            ranked = sorted(candidates, key=lambda t: (-norm_targets[t], t))
+            if concentrate_orders and ranked:
+                prop_costs_ok = all(
+                    _order_cost_pct_for_amount(
+                        investable_contribution * norm_targets[t],
+                        resolved_fee_pct=resolved_fee_pct,
+                        min_fee_base=min_fee_base,
+                        resolved_slippage_pct=resolved_slippage_pct,
+                        fx_spread=buy_fx_spread,
+                    )
+                    <= max_cost_pct + _EPSILON
+                    for t in ranked
+                )
+                if not prop_costs_ok:
+                    deltas[ranked[0]] += investable_contribution
+                    if len(ranked) > 1:
+                        concentrated_buy = True
+                else:
+                    for t in ranked:
+                        deltas[t] += investable_contribution * norm_targets[t]
+            else:
+                for t in all_tickers:
+                    deltas[t] += investable_contribution * norm_targets[t]
 
         # 3. Si aún persiste ruptura de banda y se permiten ventas, ajustar posiciones.
         mid_positions = {t: pos[t] + deltas[t] for t in all_tickers}
@@ -262,7 +341,7 @@ def compute_rebalance_plan(
             abs(mid_weights[t] - norm_targets[t]) > banda + _EPSILON for t in all_tickers
         )
 
-        if still_breached and allow_sells and mid_total > _EPSILON:
+        if not concentrated_buy and still_breached and allow_sells and mid_total > _EPSILON:
             for t in all_tickers:
                 deltas[t] = (norm_targets[t] * mid_total) - pos[t]
 
@@ -283,10 +362,12 @@ def compute_rebalance_plan(
             continue
         action = "BUY" if diff > 0 else "SELL"
         amount = round(abs(diff), 4)
-        broker_fee_base = max(amount * resolved_fee_pct, min_fee_base) if amount > 0 else 0.0
-        broker_fee_pct = (broker_fee_base / amount) if amount > 0 else 0.0
-        order_cost_pct = broker_fee_pct + resolved_slippage_pct + (
-            buy_fx_spread if action == "BUY" else sell_fx_spread
+        order_cost_pct = _order_cost_pct_for_amount(
+            amount,
+            resolved_fee_pct=resolved_fee_pct,
+            min_fee_base=min_fee_base,
+            resolved_slippage_pct=resolved_slippage_pct,
+            fx_spread=buy_fx_spread if action == "BUY" else sell_fx_spread,
         )
         est_cost = round(amount * order_cost_pct, 4)
         total_cost += est_cost
@@ -386,24 +467,30 @@ def compute_portfolio_metrics(
         raise ValueError("Serie de precios alineada insuficiente para PyPortfolioOpt")
 
     mu = expected_returns.mean_historical_return(aligned, frequency=252)
-    cov = risk_models.sample_cov(aligned, frequency=252)
-
     w_vec = np.array([norm_w.get(c, 0.0) for c in cols], dtype=float)
     exp_ret = float(np.dot(w_vec, mu.to_numpy(dtype=float)))
-    vol = float(math.sqrt(max(0.0, float(w_vec @ cov.to_numpy(dtype=float) @ w_vec))))
-    sharpe = (exp_ret - risk_free_rate) / vol if vol > _EPSILON else 0.0
 
-    if len(cols) == 1:
-        min_vol_weights = {cols[0]: 1.0}
+    if len(aligned) < 3:
+        vol = 0.0
+        sharpe = 0.0
+        equal = round(1.0 / len(cols), 6)
+        min_vol_weights = {c: equal for c in cols}
     else:
-        try:
-            ef = EfficientFrontier(mu, cov)
-            ef.min_volatility()
-            cleaned = ef.clean_weights()
-            min_vol_weights = {str(k): round(float(v), 6) for k, v in cleaned.items()}
-        except Exception:
-            equal = round(1.0 / len(cols), 6)
-            min_vol_weights = {c: equal for c in cols}
+        cov = risk_models.sample_cov(aligned, frequency=252)
+        vol = float(math.sqrt(max(0.0, float(w_vec @ cov.to_numpy(dtype=float) @ w_vec))))
+        sharpe = (exp_ret - risk_free_rate) / vol if vol > _EPSILON else 0.0
+
+        if len(cols) == 1:
+            min_vol_weights = {cols[0]: 1.0}
+        else:
+            try:
+                ef = EfficientFrontier(mu, cov)
+                ef.min_volatility()
+                cleaned = ef.clean_weights()
+                min_vol_weights = {str(k): round(float(v), 6) for k, v in cleaned.items()}
+            except Exception:
+                equal = round(1.0 / len(cols), 6)
+                min_vol_weights = {c: equal for c in cols}
 
     return PortfolioMetrics(
         expected_annual_return=round(exp_ret, 6),

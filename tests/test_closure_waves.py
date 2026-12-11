@@ -195,11 +195,11 @@ def test_p1_1_costos_unificados_y_aporte_minimo_pen_en_gate(
     monkeypatch.setenv("TRADING_MODE", "paper")
     policy = load_policy(POLICY_YAML)
     costs = resolve_cost_config(policy)
-    assert costs["fee_pct"] == pytest.approx(0.001)
+    assert costs["fee_pct"] == pytest.approx(0.0005)
     assert costs["slippage_pct"] == pytest.approx(0.0005)
-    assert costs["min_fee_usd"] == pytest.approx(1.0)
+    assert costs["min_fee_usd"] == pytest.approx(1.90)
 
-    # Con S/ 1,500 en 1 ETF (FX=0.27 -> min_fee_usd=1 -> ~S/3.70 = 0.247% + 0.05% + 0.35% = ~0.647% > 0.50%).
+    # Con S/ 1,500 en 1 ETF (FX=0.27 -> min_fee_usd=1.90 -> ~S/7.04 = 0.469% + 0.05% + 0.35% = ~0.869% > 0.65%).
     plan_small = compute_rebalance_plan(
         positions_base={"VWRA": 6600.0, "AGGU": 2000.0, "IUIT": 450.0, "DTLA": 450.0, "IGLN": 500.0},
         target_weights={"VWRA": 0.66, "AGGU": 0.20, "IUIT": 0.045, "DTLA": 0.045, "IGLN": 0.05},
@@ -207,7 +207,7 @@ def test_p1_1_costos_unificados_y_aporte_minimo_pen_en_gate(
         fx_pen_usd=0.27,
         policy=policy,
     )
-    assert plan_small.orders[0].cost_pct >= 0.006
+    assert plan_small.orders[0].cost_pct >= 0.008
 
     personal_db, market_db, journal_db = _seed_pen_environment(tmp_path)
     res_small = run_paper_cycle(
@@ -223,14 +223,14 @@ def test_p1_1_costos_unificados_y_aporte_minimo_pen_en_gate(
     )
     assert res_small.decision_status == NO_ACTUAR
 
-    # Aporte concentrado de S/ 3,800 en 1 ETF subponderado (satélites ya cubiertos -> 100% a VWRA, costo <= 0.50% -> PROPONER).
+    # Aporte de S/ 3,000 con concentración D9/D10 en 1 ETF subponderado (costo ~0.635% <= 0.65% -> PROPONER).
     res_ok = run_paper_cycle(
         personal_db=personal_db,
         market_db=market_db,
         journal_db=journal_db,
         policy_path=POLICY_YAML,
-        target_weights={"VWRA": 0.70, "AGGU": 0.18, "IUIT": 0.04, "DTLA": 0.04, "IGLN": 0.04},
-        contribution_base=3800.0,
+        objetivo_path=OBJETIVO_YAML,
+        contribution_base=3000.0,
         allow_sells=False,
         dry_run=True,
         as_of=date(2026, 11, 20),
@@ -365,12 +365,12 @@ def test_p2_2_simulacion_pen_con_spread_y_torneo_pen(tmp_path: Path) -> None:
             for i, dt in enumerate(dates):
                 px = 100.0 * (1.0005**i)
                 conn.execute(
-                    "INSERT INTO prices_daily VALUES (?, ?, ?, ?, ?, ?, ?, 1000, 'USD', 'test')",
+                    "INSERT INTO prices_daily (ticker, date, open, high, low, close, adj_close, volume, currency, source) VALUES (?, ?, ?, ?, ?, ?, ?, 1000, 'USD', 'test')",
                     (t, dt.strftime("%Y-%m-%d"), px, px, px, px, px),
                 )
         for i, dt in enumerate(dates):
             conn.execute(
-                "INSERT INTO fx_rates VALUES ('PEN', 'USD', ?, ?, 'test')",
+                "INSERT INTO fx_rates (base_currency, quote_currency, date, rate, source) VALUES ('PEN', 'USD', ?, ?, 'test')",
                 (dt.strftime("%Y-%m-%d"), 0.30 - i * 0.0002),
             )
         conn.commit()
@@ -386,7 +386,7 @@ def test_p2_2_simulacion_pen_con_spread_y_torneo_pen(tmp_path: Path) -> None:
     tour = run_strategy_tournament_from_db(
         market_db, policy_path=POLICY_YAML, train_window=60, test_window=30, denominate="PEN"
     )
-    assert tour.fees == pytest.approx(0.0045)  # 0.001 fee + 0.0035 FX spread
+    assert tour.fees == pytest.approx(0.004)  # 0.0005 fee Tiered + 0.0035 FX spread
 
 
 def test_p2_3_p2_4_p2_5_timescale_health_log_y_bcrp(

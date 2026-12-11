@@ -14,6 +14,7 @@ from src.broker.ibkr_client import (
     IBKRGatewayClient,
     LiveTradingBlockedError,
     assert_paper_trading_mode,
+    load_contracts_config,
 )
 from src.broker.paper_executor import (
     PaperExecutionResult,
@@ -36,6 +37,7 @@ from src.engine.fx import (
     FxUnavailableError,
     get_usd_per_pen,
     prices_in_base,
+    today_lima,
 )
 from src.engine.optimizer import compute_rebalance_plan, resolve_cost_config
 from src.engine.simulator import simulate_from_market_db
@@ -199,7 +201,7 @@ def run_paper_cycle(
 
     resolved_targets = target_weights or load_target_portfolio(objetivo_path, policy=policy)
     all_tickers = sorted(set(positions_base.keys()) | set(resolved_targets.keys()))
-    effective_as_of = as_of or date.today()
+    effective_as_of = as_of or today_lima()
     base_ccy = str(policy.get("moneda_base", "USD")).upper()
 
     try:
@@ -432,6 +434,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_DECISION_CONFIG_PATH),
         help="Ruta a config/decision.yaml.",
     )
+    parser.add_argument(
+        "--contracts",
+        default=None,
+        help="Ruta a config/contratos.yaml.",
+    )
+    parser.add_argument(
+        "--check-contracts",
+        action="store_true",
+        help="Solo califica contratos contra ib-gateway en paper sin enviar órdenes.",
+    )
     return parser
 
 
@@ -442,6 +454,28 @@ def main(
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.check_contracts:
+        contracts = load_contracts_config(args.contracts)
+        client = (
+            broker_client
+            if broker_client is not None
+            else IBKRGatewayClient(host=args.ibkr_host, port=args.ibkr_port, client_id=args.client_id)
+        )
+        client.connect()
+        try:
+            checks = client.verify_contracts(contracts)  # type: ignore[attr-defined]
+        finally:
+            client.disconnect()
+        all_ok = all(bool(item.get("ok")) for item in checks)
+        for item in checks:
+            tag = "OK" if item.get("ok") else "FAIL"
+            print(
+                f"[check-contracts] {tag} | {item['ticker']} "
+                f"exch={item['exchange']}/{item['primaryExchange']} "
+                f"conId={item['conId']} err={item['error']}"
+            )
+        return 0 if all_ok else 2
+
     dry_run = not bool(args.execute)
     parsed_as_of = date.fromisoformat(args.as_of[:10]) if args.as_of else None
 
@@ -464,6 +498,7 @@ def main(
             as_of=parsed_as_of,
             confirmed_hash=args.confirm_hash,
             decision_config_path=args.decision_config,
+            contracts_path=args.contracts,
         )
     except (LiveTradingBlockedError, FxUnavailableError, FxStaleError) as exc:
         print(f"[run-paper] BLOQUEADO | {exc}")

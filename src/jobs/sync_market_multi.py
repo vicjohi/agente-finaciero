@@ -1,8 +1,9 @@
-"""Sincronización multi-fuente (yfinance + stooq + BCRP) con validación cruzada."""
+"""Sincronización multi-fuente (yfinance + EODHD + Twelve Data + BCRP) con validación cruzada."""
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -12,15 +13,19 @@ from src.data.providers import (
     DEFAULT_MERCADOS_PATH,
     _period_to_start_end,
     fetch_bcrp_fx,
+    fetch_eodhd_prices,
     fetch_stooq_fx,
     fetch_stooq_prices,
+    fetch_twelvedata_fx,
+    fetch_twelvedata_prices,
     fetch_with_fallback_and_validate,
     fetch_yfinance_fx,
     fetch_yfinance_prices,
+    filter_open_market_intraday_rows,
     load_markets_config,
 )
 from src.db.journal import log_data_health_event
-from src.db.schema import init_market_db
+from src.db.schema import connect_sqlite, init_market_db
 from src.jobs.sync_market import (
     DEFAULT_POLICY_PATH,
     sync_etf_metadata,
@@ -47,6 +52,25 @@ def _fetch_price_from_source(
             ticker=ticker,
             period=period,
             expected_currency=expected_ccy,
+            scale=scale,
+        )
+    if provider == "eodhd":
+        start_d, end_d = _period_to_start_end(period)
+        return fetch_eodhd_prices(
+            symbol,
+            ticker=ticker,
+            start_date=start_d,
+            end_date=end_d,
+            currency=expected_ccy,
+            scale=scale,
+        )
+    if provider == "twelvedata":
+        out_map = {"5d": 10, "1mo": 35, "3mo": 95, "6mo": 190, "1y": 370, "max": 5000}
+        return fetch_twelvedata_prices(
+            symbol,
+            ticker=ticker,
+            outputsize=out_map.get(str(period).lower(), 35),
+            currency=expected_ccy,
             scale=scale,
         )
     if provider == "stooq":
@@ -89,6 +113,14 @@ def _fetch_fx_from_source(
             period=period,
             invert=invert,
         )
+    if provider == "twelvedata":
+        symbol = str(src.get("symbol", "")).strip()
+        return fetch_twelvedata_fx(
+            symbol,
+            base_currency=base_ccy,
+            quote_currency=quote_ccy,
+            invert=invert,
+        )
     if provider == "stooq":
         symbol = str(src.get("symbol", "")).strip()
         return fetch_stooq_fx(
@@ -98,6 +130,54 @@ def _fetch_fx_from_source(
             invert=invert,
         )
     raise ValueError(f"Proveedor FX desconocido: {provider!r}")
+
+
+def _needs_adj_full_resync(
+    db_path: Path,
+    ticker: str,
+    new_rows: list[dict[str, Any]],
+    *,
+    tol: float = 0.001,
+) -> bool:
+    """Detecta si el factor adj_close/close de una descarga parcial difiere del histórico guardado."""
+    if not new_rows or not db_path.is_file():
+        return False
+    by_date = {
+        str(r["date"])[:10]: r
+        for r in new_rows
+        if r.get("date") and float(r.get("close") or 0.0) > 0 and float(r.get("adj_close") or 0.0) > 0
+    }
+    if not by_date:
+        return False
+    min_d = min(by_date.keys())
+    max_d = max(by_date.keys())
+    with connect_sqlite(db_path, read_only=True) as conn:
+        existing = conn.execute(
+            """
+            SELECT date, close, adj_close
+            FROM prices_daily
+            WHERE ticker = ? AND date >= ? AND date <= ?
+            ORDER BY date ASC
+            LIMIT 1
+            """,
+            (ticker.upper(), min_d, max_d),
+        ).fetchone()
+    if existing is None:
+        return False
+    old_close = float(existing["close"] or 0.0)
+    old_adj = float(existing["adj_close"] or 0.0)
+    if old_close <= 0 or old_adj <= 0:
+        return False
+    match_new = by_date.get(str(existing["date"])[:10])
+    if match_new is None:
+        return False
+    new_close = float(match_new["close"])
+    new_adj = float(match_new["adj_close"])
+    if new_close <= 0 or new_adj <= 0:
+        return False
+    old_ratio = old_adj / old_close
+    new_ratio = new_adj / new_close
+    return abs(new_ratio - old_ratio) / max(old_ratio, 1e-12) > tol
 
 
 def sync_market_multi(
@@ -110,6 +190,8 @@ def sync_market_multi(
     fx_pairs: list[tuple[str, str]] | None = None,
     period: str = "1mo",
     cross_validate: bool = True,
+    filter_intraday: bool = True,
+    now_utc: datetime | None = None,
     price_source_fetcher: Callable[[str, dict[str, Any], dict[str, Any], str], list[dict[str, Any]]]
     | None = None,
     fx_source_fetcher: Callable[[str, str, dict[str, Any], str], list[dict[str, Any]]] | None = None,
@@ -143,6 +225,8 @@ def sync_market_multi(
     sources_used: dict[str, str] = {}
     warnings: list[str] = []
     divergent_skipped: list[str] = []
+    uncontrasted: list[str] = []
+    adj_resynced: list[str] = []
 
     for ticker in selected_tickers:
         etf_cfg = etf_map.get(ticker)
@@ -150,11 +234,20 @@ def sync_market_multi(
             warnings.append(f"{ticker}: no configurado en config/mercados.yaml")
             continue
         sources = list(etf_cfg.get("sources") or [])
+        exchange = str(etf_cfg.get("exchange") or "NYSE")
 
-        def _run_price_src(src: dict[str, Any]) -> list[dict[str, Any]]:
-            if price_source_fetcher is not None:
-                return price_source_fetcher(ticker, etf_cfg, src, period)
-            return _fetch_price_from_source(ticker, etf_cfg, src, period=period)
+        def _run_price_src(src: dict[str, Any], target_period: str = period) -> list[dict[str, Any]]:
+            raw_rows = (
+                price_source_fetcher(ticker, etf_cfg, src, target_period)
+                if price_source_fetcher is not None
+                else _fetch_price_from_source(ticker, etf_cfg, src, period=target_period)
+            )
+            if filter_intraday and raw_rows:
+                filtered_rows, _ = filter_open_market_intraday_rows(
+                    raw_rows, exchange=exchange, now_utc=now_utc
+                )
+                return filtered_rows
+            return raw_rows
 
         res = fetch_with_fallback_and_validate(
             sources,
@@ -168,7 +261,23 @@ def sync_market_multi(
         if res["skipped_divergence"]:
             divergent_skipped.append(ticker)
         elif res["rows"]:
-            all_price_rows.extend(res["rows"])
+            chosen_rows = res["rows"]
+            if res.get("contrast_status") == "SIN_CONTRASTE":
+                uncontrasted.append(ticker)
+            if str(period).lower() != "max" and _needs_adj_full_resync(
+                resolved_db, ticker, chosen_rows
+            ):
+                full_rows = _run_price_src(
+                    next(
+                        (s for s in sources if str(s.get("provider")) == res.get("selected_source")),
+                        sources[0],
+                    ),
+                    target_period="max",
+                )
+                if full_rows:
+                    chosen_rows = full_rows
+                    adj_resynced.append(ticker)
+            all_price_rows.extend(chosen_rows)
             if res["selected_source"]:
                 sources_used[ticker] = str(res["selected_source"])
 
@@ -197,6 +306,8 @@ def sync_market_multi(
         if res["skipped_divergence"]:
             divergent_skipped.append(pair_label)
         elif res["rows"]:
+            if res.get("contrast_status") == "SIN_CONTRASTE":
+                uncontrasted.append(pair_label)
             all_fx_rows.extend(res["rows"])
             if res["selected_source"]:
                 sources_used[pair_label] = str(res["selected_source"])
@@ -213,10 +324,18 @@ def sync_market_multi(
                 ticker=div_ticker,
                 details={"warnings": [w for w in warnings if w.startswith(f"{div_ticker}:") or w.startswith(f"FX {div_ticker}:")]},
             )
+        if uncontrasted:
+            log_data_health_event(
+                journal_db,
+                source_job="sync_market_multi",
+                status="SIN_CONTRASTE",
+                ticker=",".join(uncontrasted[:10]),
+                details={"uncontrasted": uncontrasted},
+            )
         log_data_health_event(
             journal_db,
             source_job="sync_market_multi",
-            status="WARN" if warnings else "OK",
+            status="WARN" if (warnings or uncontrasted) else "OK",
             ticker="",
             details={
                 "prices_inserted": p_stats["inserted"],
@@ -224,6 +343,8 @@ def sync_market_multi(
                 "fx_inserted": fx_stats["inserted"],
                 "fx_updated": fx_stats["updated"],
                 "divergent_skipped": divergent_skipped,
+                "uncontrasted": uncontrasted,
+                "adj_resynced": adj_resynced,
                 "warnings": warnings,
             },
         )
@@ -236,6 +357,8 @@ def sync_market_multi(
         "fx_updated": fx_stats["updated"],
         "sources_used": sources_used,
         "divergent_skipped": divergent_skipped,
+        "uncontrasted": uncontrasted,
+        "adj_resynced": adj_resynced,
         "warnings": warnings,
     }
 

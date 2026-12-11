@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS prices_daily (
     volume REAL DEFAULT 0.0,
     currency TEXT NOT NULL DEFAULT 'USD',
     source TEXT NOT NULL DEFAULT 'yfinance',
+    fetched_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (ticker, date)
 );
 
@@ -45,6 +46,7 @@ CREATE TABLE IF NOT EXISTS fx_rates (
     date TEXT NOT NULL,
     rate REAL NOT NULL,
     source TEXT NOT NULL DEFAULT 'yfinance',
+    fetched_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (base_currency, quote_currency, date)
 );
 
@@ -510,6 +512,10 @@ def init_market_db(db_path: str | Path | None = None) -> Path:
     resolved = resolve_market_db_path(db_path)
     with connect_sqlite(resolved, read_only=False) as conn:
         conn.executescript(_MARKET_SCHEMA_SQL)
+        for tbl in ("prices_daily", "fx_rates"):
+            cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl});").fetchall()}
+            if "fetched_at" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN fetched_at TEXT NOT NULL DEFAULT '';")
         conn.execute("PRAGMA journal_mode=DELETE;")
     return resolved
 

@@ -35,6 +35,7 @@ from src.engine.fx import (
     FxUnavailableError,
     get_usd_per_pen,
     prices_in_base,
+    today_lima,
 )
 from src.engine.optimizer import (
     PortfolioMetrics,
@@ -276,7 +277,7 @@ def answer_question(
     snapshot = _read_personal_state(resolved_personal)
     resolved_targets = target_weights or load_target_portfolio(objetivo_path, policy=policy)
 
-    effective_as_of = as_of or date.today()
+    effective_as_of = as_of or today_lima()
     base_ccy = str(policy.get("moneda_base", "USD")).upper()
     try:
         thresholds = load_decision_thresholds(decision_config_path or DEFAULT_DECISION_CONFIG_PATH)
@@ -492,12 +493,20 @@ def answer_question(
             thresholds,
         )
 
+    effective_provider = llm.infer_provider(
+        provider=provider,
+        light=light,
+        model=None,
+        client=llm_client,
+    )
+
     try:
         rag_hits = search_documents(
             question,
             lancedb_path=lancedb_path,
             top_k=top_k,
             embedder=embedder,
+            exclude_private=(effective_provider != "ollama"),
         )
     except Exception:
         rag_hits = []
@@ -541,12 +550,6 @@ def answer_question(
         ),
     }
 
-    effective_provider = llm.infer_provider(
-        provider=provider,
-        light=light,
-        model=None,
-        client=llm_client,
-    )
     prompt_payload = (
         deterministic_payload
         if effective_provider == "ollama"

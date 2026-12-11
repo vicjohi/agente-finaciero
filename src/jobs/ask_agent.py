@@ -22,7 +22,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--light",
         action="store_true",
-        help="Usa el modelo ligero (LLM_MODEL_LIGHT).",
+        help="Usa el modelo ligero (LLM_MODEL_LIGHT / OLLAMA_MODEL_LIGHT).",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=["ollama", "gemini", "hybrid"],
+        default=None,
+        help="Proveedor LLM explícito (ollama, gemini o hybrid).",
     )
     parser.add_argument(
         "--top-k",
@@ -60,8 +66,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         contribution_base=args.contribution,
         top_k=args.top_k,
         light=args.light,
+        provider=args.provider,
         record_journal=not args.no_journal,
     )
+
+    if resp.decision_gate is not None:
+        print(
+            f"[decision-gate] status={resp.decision_gate.status} "
+            f"proposal_hash={resp.proposal_hash or ''}"
+        )
+        for reason in resp.decision_gate.reasons:
+            print(f"  - {reason}")
 
     if resp.validation is not None:
         estado = "APROBADO" if resp.validation.approved else "RECHAZADO"

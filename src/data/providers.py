@@ -6,15 +6,20 @@ import csv
 import io
 import json
 import math
+import os
 import re
+import time
+import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yaml
 
+from src.engine.fx import today_lima
 from src.jobs.sync_market import (
     DEFAULT_MAX_RETRIES,
     _configure_yfinance_cache,
@@ -290,7 +295,7 @@ def parse_bcrp_json(
 
 
 def _period_to_start_end(period: str, *, end_date: date | None = None) -> tuple[str, str]:
-    end_d = end_date or date.today()
+    end_d = end_date or today_lima()
     norm = str(period or "1mo").strip().lower()
     days_map = {
         "5d": 10,
@@ -305,6 +310,283 @@ def _period_to_start_end(period: str, *, end_date: date | None = None) -> tuple[
     lookback = days_map.get(norm, 35)
     start_d = end_d - timedelta(days=lookback)
     return start_d.isoformat(), end_d.isoformat()
+
+
+_EXCHANGE_CLOSE_HOURS: dict[str, tuple[str, dtime]] = {
+    "LSE": ("Europe/London", dtime(16, 35)),
+    "LSEETF": ("Europe/London", dtime(16, 35)),
+    "NYSE": ("America/New_York", dtime(16, 10)),
+    "NASDAQ": ("America/New_York", dtime(16, 10)),
+    "US": ("America/New_York", dtime(16, 10)),
+}
+
+
+def filter_open_market_intraday_rows(
+    rows: list[dict[str, Any]],
+    *,
+    exchange: str = "NYSE",
+    now_utc: datetime | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Descarta la barra del día en curso si la bolsa aún no cerró (evita precios intradía)."""
+    if not rows:
+        return rows, False
+    exch_u = str(exchange or "NYSE").strip().upper()
+    tz_name, close_t = _EXCHANGE_CLOSE_HOURS.get(exch_u, ("America/New_York", dtime(16, 10)))
+    utc_ref = now_utc or datetime.now(timezone.utc)
+    if utc_ref.tzinfo is None:
+        utc_ref = utc_ref.replace(tzinfo=timezone.utc)
+    local_now = utc_ref.astimezone(ZoneInfo(tz_name))
+    if local_now.weekday() >= 5 or local_now.time() >= close_t:
+        return rows, False
+    today_str = local_now.date().isoformat()
+    filtered = [r for r in rows if str(r.get("date", ""))[:10] != today_str]
+    return filtered, len(filtered) < len(rows)
+
+
+def parse_twelvedata_json(
+    payload: dict[str, Any] | str,
+    *,
+    ticker: str,
+    currency: str = "USD",
+    scale: float = 1.0,
+    source: str = "twelvedata",
+) -> list[dict[str, Any]]:
+    """Parsea la respuesta JSON /time_series de Twelve Data para precios diarios."""
+    data = json.loads(payload) if isinstance(payload, str) else payload
+    if not isinstance(data, dict) or data.get("status") == "error":
+        return []
+    values = data.get("values") or []
+    if not isinstance(values, list):
+        return []
+
+    rows: list[dict[str, Any]] = []
+    norm_ticker = str(ticker).strip().upper()
+    norm_ccy = str(currency).strip().upper() or "USD"
+    for rec in values:
+        if not isinstance(rec, dict):
+            continue
+        date_str = str(rec.get("datetime") or "").strip()[:10]
+        if not _ISO_DATE_RE.match(date_str):
+            continue
+        try:
+            close_val = float(rec.get("close", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(close_val) or close_val <= 0:
+            continue
+
+        def _f(key: str, default: float) -> float:
+            try:
+                v = float(rec.get(key, default))
+                return v if math.isfinite(v) else default
+            except (TypeError, ValueError):
+                return default
+
+        rows.append(
+            {
+                "ticker": norm_ticker,
+                "date": date_str,
+                "open": _f("open", close_val),
+                "high": _f("high", close_val),
+                "low": _f("low", close_val),
+                "close": close_val,
+                "adj_close": close_val,
+                "volume": _f("volume", 0.0),
+                "currency": norm_ccy,
+                "source": source,
+            }
+        )
+    rows.sort(key=lambda r: r["date"])
+    return normalize_currency_and_scale(
+        rows,
+        expected_currency=norm_ccy,
+        reported_currency=norm_ccy,
+        scale=scale,
+    )
+
+
+def fetch_twelvedata_prices(
+    symbol: str,
+    *,
+    ticker: str,
+    api_key: str | None = None,
+    outputsize: int = 35,
+    currency: str = "USD",
+    scale: float = 1.0,
+    request_delay: float = 0.0,
+    http_get: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Descarga precios diarios desde Twelve Data (requiere TWELVEDATA_API_KEY)."""
+    key = (api_key if api_key is not None else os.getenv("TWELVEDATA_API_KEY", "")).strip()
+    if not key:
+        return []
+    if request_delay > 0:
+        time.sleep(request_delay)
+    getter = http_get or _default_http_get
+    q_sym = urllib.parse.quote(symbol.strip())
+    q_key = urllib.parse.quote(key)
+    url = (
+        f"https://api.twelvedata.com/time_series?symbol={q_sym}"
+        f"&interval=1day&outputsize={int(outputsize)}&apikey={q_key}"
+    )
+    raw = getter(url)
+    return parse_twelvedata_json(
+        raw,
+        ticker=ticker,
+        currency=currency,
+        scale=scale,
+        source="twelvedata",
+    )
+
+
+def fetch_twelvedata_fx(
+    symbol: str,
+    *,
+    base_currency: str,
+    quote_currency: str,
+    invert: bool = False,
+    api_key: str | None = None,
+    outputsize: int = 35,
+    http_get: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Descarga tasas FX diarias desde Twelve Data."""
+    key = (api_key if api_key is not None else os.getenv("TWELVEDATA_API_KEY", "")).strip()
+    if not key:
+        return []
+    getter = http_get or _default_http_get
+    q_sym = urllib.parse.quote(symbol.strip())
+    q_key = urllib.parse.quote(key)
+    url = (
+        f"https://api.twelvedata.com/time_series?symbol={q_sym}"
+        f"&interval=1day&outputsize={int(outputsize)}&apikey={q_key}"
+    )
+    raw = getter(url)
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict) or data.get("status") == "error":
+        return []
+    base_u = str(base_currency).strip().upper()
+    quote_u = str(quote_currency).strip().upper()
+    rows: list[dict[str, Any]] = []
+    for rec in data.get("values") or []:
+        if not isinstance(rec, dict):
+            continue
+        date_str = str(rec.get("datetime") or "").strip()[:10]
+        if not _ISO_DATE_RE.match(date_str):
+            continue
+        try:
+            rate = float(rec.get("close", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(rate) or rate <= 0:
+            continue
+        if invert:
+            rate = 1.0 / rate
+        rows.append(
+            {
+                "base_currency": base_u,
+                "quote_currency": quote_u,
+                "date": date_str,
+                "rate": rate,
+                "source": "twelvedata",
+            }
+        )
+    rows.sort(key=lambda r: r["date"])
+    return rows
+
+
+def parse_eodhd_json(
+    payload: list[dict[str, Any]] | str,
+    *,
+    ticker: str,
+    currency: str = "USD",
+    scale: float = 1.0,
+    source: str = "eodhd",
+) -> list[dict[str, Any]]:
+    """Parsea la respuesta JSON diaria /api/eod de EODHD."""
+    data = json.loads(payload) if isinstance(payload, str) else payload
+    if not isinstance(data, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    norm_ticker = str(ticker).strip().upper()
+    norm_ccy = str(currency).strip().upper() or "USD"
+    for rec in data:
+        if not isinstance(rec, dict):
+            continue
+        date_str = str(rec.get("date") or "").strip()[:10]
+        if not _ISO_DATE_RE.match(date_str):
+            continue
+        try:
+            close_val = float(rec.get("close", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(close_val) or close_val <= 0:
+            continue
+
+        def _f(key: str, default: float) -> float:
+            val = rec.get(key)
+            if val is None:
+                return default
+            try:
+                parsed = float(val)
+                return parsed if math.isfinite(parsed) else default
+            except (TypeError, ValueError):
+                return default
+
+        adj_val = _f("adjusted_close", close_val)
+        rows.append(
+            {
+                "ticker": norm_ticker,
+                "date": date_str,
+                "open": _f("open", close_val),
+                "high": _f("high", close_val),
+                "low": _f("low", close_val),
+                "close": close_val,
+                "adj_close": adj_val if adj_val > 0 else close_val,
+                "volume": _f("volume", 0.0),
+                "currency": norm_ccy,
+                "source": source,
+            }
+        )
+    rows.sort(key=lambda r: r["date"])
+    return normalize_currency_and_scale(
+        rows,
+        expected_currency=norm_ccy,
+        reported_currency=norm_ccy,
+        scale=scale,
+    )
+
+
+def fetch_eodhd_prices(
+    symbol: str,
+    *,
+    ticker: str,
+    api_key: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    currency: str = "USD",
+    scale: float = 1.0,
+    http_get: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Descarga precios EOD desde EODHD (requiere EODHD_API_KEY)."""
+    key = (api_key if api_key is not None else os.getenv("EODHD_API_KEY", "")).strip()
+    if not key:
+        return []
+    getter = http_get or _default_http_get
+    q_sym = urllib.parse.quote(symbol.strip())
+    q_key = urllib.parse.quote(key)
+    url = f"https://eodhd.com/api/eod/{q_sym}?api_token={q_key}&fmt=json"
+    if start_date:
+        url += f"&from={urllib.parse.quote(start_date[:10])}"
+    if end_date:
+        url += f"&to={urllib.parse.quote(end_date[:10])}"
+    raw = getter(url)
+    return parse_eodhd_json(
+        raw,
+        ticker=ticker,
+        currency=currency,
+        scale=scale,
+        source="eodhd",
+    )
 
 
 def fetch_stooq_prices(
@@ -388,7 +670,13 @@ def fetch_yfinance_prices(
     import yfinance as yf
 
     _configure_yfinance_cache(yf)
-    hist = _fetch_history_with_retries(yf, symbol, period, max_retries=max_retries)
+    hist = _fetch_history_with_retries(
+        yf,
+        symbol,
+        period,
+        max_retries=max_retries,
+        auto_adjust=False,
+    )
     if hist is None or hist.empty:
         return []
 
@@ -452,7 +740,13 @@ def fetch_yfinance_fx(
     import yfinance as yf
 
     _configure_yfinance_cache(yf)
-    hist = _fetch_history_with_retries(yf, symbol, period, max_retries=max_retries)
+    hist = _fetch_history_with_retries(
+        yf,
+        symbol,
+        period,
+        max_retries=max_retries,
+        auto_adjust=False,
+    )
     if hist is None or hist.empty:
         return []
 
@@ -560,10 +854,12 @@ def fetch_with_fallback_and_validate(
             "warnings": warnings,
             "skipped_divergence": False,
             "divergence_check": None,
+            "contrast_status": "SIN_DATOS",
         }
 
     primary_src, primary_rows = successful[0]
     divergence_check: dict[str, Any] | None = None
+    contrast_status = "SIN_CONTRASTE"
     if cross_validate and len(successful) >= 2:
         secondary_src, secondary_rows = successful[1]
         divergence_check = check_cross_source_divergence(
@@ -585,7 +881,13 @@ def fetch_with_fallback_and_validate(
                 "warnings": warnings,
                 "skipped_divergence": True,
                 "divergence_check": divergence_check,
+                "contrast_status": "DIVERGENTE",
             }
+        contrast_status = "CONTRASTADO"
+    elif cross_validate:
+        warnings.append(
+            f"SIN_CONTRASTE: solo respondió {primary_src.get('provider')} (no hubo 2ª fuente para comparar)."
+        )
 
     return {
         "rows": primary_rows,
@@ -593,4 +895,5 @@ def fetch_with_fallback_and_validate(
         "warnings": warnings,
         "skipped_divergence": False,
         "divergence_check": divergence_check,
+        "contrast_status": contrast_status,
     }

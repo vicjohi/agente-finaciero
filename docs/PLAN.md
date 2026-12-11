@@ -38,14 +38,15 @@
 | ID | Decisión aprobada | Implementación vigente |
 | --- | --- | --- |
 | **D1** | Moneda base `PEN` unificada en política y docs | `config/politica.yaml` (`moneda_base: PEN`) y `config/politica_inversion.md` alineados (`USD` solo como cotización de ETFs). |
-| **D2** | Tope de costo incluye spread FX | `costo_operacion_max_pct: 0.005` (`0.50%`) y `costo_operacion_incluye_fx: true` en `config/politica.yaml`. |
-| **D3** | Fricción en aportes pequeños | `aporte_minimo_pen: 2500`; el gate devuelve `NO_ACTUAR` (acumular) si el aporte es menor o el costo con mínimo USD supera el tope. |
+| **D2** | Tope de costo incluye spread FX | `costo_operacion_max_pct: 0.0065` (`0.65%` tras D10) y `costo_operacion_incluye_fx: true` en `config/politica.yaml`. |
+| **D3** | Fricción en aportes pequeños | `aporte_minimo_pen: 3000` (tras D10); el gate devuelve `NO_ACTUAR` (acumular) si el aporte es menor o el costo con mínimo USD supera el tope. |
 | **D4** | Colchón de liquidez (6 meses en PEN) | `liquidez_meses_gasto: 6` y `liquidez.haircut_etf_usd_pct: 0.10` (`IB01` en USD cuenta al `90%`). |
 | **D5** | Fuente FX y spread cambiario | Serie BCRP Venta (`PD04638PD`) + `yfinance` en `config/mercados.yaml`; `fx.spread_pct: 0.0035` en `config/politica.yaml`. |
 | **D6** | Cartera objetivo explícita y válida | `config/objetivo.yaml` (`VWRA 0.66`, `AGGU 0.20`, `IUIT 0.045`, `DTLA 0.045`, `IGLN 0.05` — ≥ 10% satélites, núcleo ≤ 90%) validado al cargar por `validator.load_target_portfolio()` y compartido por `orchestrator` y `run_paper`. |
 | **D7** | Privacidad en LLM externo | `DEFAULT_LLM_PROVIDER = "hybrid"`; si el proveedor es externo, `orchestrator._sanitize_payload_for_external_llm()` redacta saldos/patrimonio/montos y envía solo pesos, meses de liquidez y estado del gate. |
-| **D8** | Costos unificados con mínimo por orden | Sección única `costos` en `config/politica.yaml` (`fee_pct: 0.001`, `slippage_pct: 0.0005`, `min_fee_usd: 1.0`), leída por `optimizer.py`, `simulator.py`, `batch_sweep.py`, `forward_cohort.py`, `simulation_lab.py` y `run_paper.py`. |
-| **D9** | Órdenes enteras y rotación | `config/contratos.yaml` para 12 ETFs UCITS (`exchange: SMART`, `primaryExchange: LSEETF`, `allow_fractional: false`, `limit_buffer_pct: 0.005`, órdenes `LMT`), con efectivo residual contabilizado (`residual_cash_base`). |
+| **D8** | Costos unificados con mínimo por orden | Sección única `costos` en `config/politica.yaml` leída por `optimizer.py`, `simulator.py`, `batch_sweep.py`, `forward_cohort.py`, `simulation_lab.py` y `run_paper.py`. |
+| **D9** | Órdenes enteras y concentración | `config/contratos.yaml` para 12 ETFs UCITS (`exchange: SMART`, `primaryExchange: LSEETF`, `allow_fractional: false`, `limit_buffer_pct: 0.005`, órdenes `LMT`), con concentración determinista en `optimizer.py` y efectivo residual (`residual_cash_base`). |
+| **D10** | Tarifa real IBKR LSE USD **Tiered** | `costos: {fee_pct: 0.0005, slippage_pct: 0.0005, min_fee_usd: 1.90}` (`$1.70` + tasas de bolsa), `costo_operacion_max_pct: 0.0065` (`0.65%`) y `aporte_minimo_pen: 3000` en `config/politica.yaml`. |
 
 > **Nota tributaria:** los ETFs domiciliados en EE. UU. usados en el laboratorio sectorial (`config/rubros.yaml`) tienen tratamiento fiscal y retención de dividendos distintos a los UCITS domiciliados en Irlanda (`config/politica.yaml`). Verificar con contador antes de promover cualquier ETF de investigación a la política.
 
@@ -60,7 +61,7 @@ Todos los servicios operativos heredan `&base` (`read_only: true`, `tmpfs: [/tmp
 | --- | --- | --- | --- |
 | `test` | `test` | `python -m pytest -q -o cache_dir=/tmp/.pytest_cache` | Sin `env_file`, sin volúmenes persistentes |
 | `fetch-models` | `setup` | `python -m src.jobs.fetch_models` (`HF_HUB_OFFLINE: '0'`) | `hf_cache:/hf` |
-| `sync` | `sync` | `python -m src.jobs.sync_market` (soporta `sync_market_multi`) | `market_data:/data/market`, `./config:/app/config:ro` |
+| `sync` | `sync` | `python -m src.jobs.sync_market_multi --period 5d` | `market_data:/data/market`, `./config:/app/config:ro` |
 | `convert` | `convert` | `python -m src.jobs.convert_bank_csv` | `./inbox:/inbox`, `./config:/app/config:ro` (sin DBs) |
 | `ingest` | `ingest` | `python -m src.jobs.ingest_personal` | `personal_data`, `market_data:ro`, `agent_state`, `hf_cache:ro`, `./inbox:ro`, `./config:ro` |
 | `agent` | `agent` | `python -m src.agent.main` | `.env` + `.env.llm`; `market_data:ro`, `personal_data:ro`, `agent_state`, `hf_cache:ro`, `./config:ro` |
@@ -71,7 +72,7 @@ Todos los servicios operativos heredan `&base` (`read_only: true`, `tmpfs: [/tmp
 | `timescaledb` | `analytics` | `timescale/timescaledb:2.17.2-pg16` (`127.0.0.1:5432`) | Exige `TIMESCALE_PASSWORD`; `timescale_data` + `./sql/timescaledb/init.sql:ro` |
 | `analytics-sync` | `analytics` | `python -m src.jobs.sync_timescale` | `market_data:ro`, `./config:ro`, depende de `timescaledb` healthy (`personal.db` nunca replicada) |
 | `ollama` | `local-llm` | `ollama/ollama:0.5.4` (`127.0.0.1:11434`) | Volumen `ollama:/root/.ollama` |
-| `watcher` | `always-on` | `python -m src.jobs.watcher` *(Fase 5 pendiente)* | `market_data:ro`, `personal_data:ro`, `./config:ro` |
+| `watcher` | `always-on` | `python -m src.jobs.watcher` | `market_data:ro`, `personal_data:ro`, `./config:ro` |
 
 ### 3.2 Aislamiento de variables de entorno y respaldos
 - **`.env`** ([`.env.example`](../.env.example)): configuración común sin secretos de LLM ni bróker (`LLM_PROVIDER=hybrid`, `OLLAMA_TIMEOUT_SECONDS`, `MONTHLY_TOKEN_BUDGET`, `AGE_PUBLIC_KEY`, `TZ=America/Lima`, `TIMESCALE_PASSWORD`).
@@ -100,13 +101,13 @@ fin-agent/
 │   ├── engine/   (fx.py, validator.py, optimizer.py, decision_gate.py,
 │   │              simulator.py, simulation_lab.py, batch_sweep.py, forward_cohort.py)
 │   ├── broker/   (ibkr_client.py, paper_executor.py)
-│   ├── agent/    (llm.py, orchestrator.py, hybrid_review.py, [main.py PENDIENTE])
+│   ├── agent/    (llm.py, orchestrator.py, hybrid_review.py, main.py)
 │   └── jobs/     (ask_agent.py, backup.py, convert_bank_csv.py, data_health.py,
 │                  fetch_models.py, ingest_docs.py, ingest_personal.py, ping.py,
 │                  refresh_fx.py, review_hypothesis.py, run_paper.py,
 │                  sector_heatmap.py, sim_lab.py, sync_exogenous.py,
 │                  sync_market.py, sync_market_multi.py, sync_timescale.py,
-│                  [watcher.py PENDIENTE])
+│                  watcher.py)
 └── tests/        (135 pruebas offline + fixtures sintéticas + validación compose/skills)
 ```
 
@@ -121,19 +122,15 @@ fin-agent/
   - `src/engine/fx.py` *fail-closed* sin *look-ahead*, `refresh_fx.py` + valoración *mark-to-market* en `personal.db`.
   - `config/objetivo.yaml` y costos unificados (`costos` + `aporte_minimo_pen`) compartidos con paridad entre `orchestrator.py` y `run_paper.py`.
   - `config/contratos.yaml` (acciones enteras, `LSEETF`, órdenes `LMT`), Sharpe a 252 días en `vectorbt`, simulación pre-orden en `PEN` con spread FX.
-  - Proveedores múltiples (`yfinance`, `stooq`, BCRP venta `PD04638PD`), `data_health.py` (`America/Lima`, 34 ETFs) + persistencia en `data_health_log`, mediana de liquidez excluyendo mes parcial en `v_liquidez_meses`, y preservación íntegra de la cohorte activa `cohorte_1500_2026_12`.
+  - Proveedores múltiples (`yfinance`, `eodhd`, `twelvedata`, BCRP venta `PD04638PD`), `data_health.py` (`America/Lima`, 34 ETFs), `fetched_at`, filtro de barra intradía, marca `SIN_CONTRASTE`, auto-resync si cambia ratio `adj_close/close`, mediana excluyendo mes parcial en `v_liquidez_meses`, y preservación de `cohorte_1500_2026_12`.
+- **Cierre Fase 4 y Fase 5 (código implementado) — Verificado:** `src/agent/main.py` (REPL interactivo), `src/jobs/watcher.py` (`:ro`, <150 MB RAM, alertas Telegram sin montos), bloqueo anti-duplicados por `proposal_hash`, `qualifyContracts()` + `--check-contracts`, y privacidad RAG (`inbox/` excluido de LLM externo).
 
-### 5.2 Lo pendiente (Fases 4 cierre, 5, 6 y 7)
+### 5.2 Lo pendiente (operación continua, Fases 6 y 7)
 
-#### A. Fase 4 (cierre) y Fase 5: Operación continua local (`always-on` y REPL)
-1. **Implementar `src/jobs/watcher.py` (perfil `always-on`):**
-   - Ejecuta en `:ro` con consumo de RAM `< 150 MB` (sin importar `BAAI/bge-m3`).
-   - Revisa periódicamente `data_health` (`market.db:ro`), meses de liquidez (`v_liquidez_meses` en `personal.db:ro`) y desviación frente a `config/objetivo.yaml` (`banda_rebalanceo: ±5%`).
-   - Emite alertas estructuradas a consola y/o Telegram (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) sin ejecutar órdenes ni escribir en `personal.db`.
-2. **Implementar `src/agent/main.py` (consola interactiva del servicio `agent`):**
-   - Habilita `docker compose --profile agent run --rm agent` como sesión interactiva sobre `orchestrator.answer_question()` respetando `LLM_PROVIDER=hybrid` y `MONTHLY_TOKEN_BUDGET`.
-3. **Rutina operativa local y metas activas:**
-   - Programar en el host (cron / Task Scheduler / systemd timers) tras el cierre diario (~18:30 `America/Lima`): `sync_market_multi --period 5d` → `ingest_personal` (cuando haya nuevos CSV en `inbox/`) → `data_health --include-research --journal-db /data/state/journal.db`; semanal `--period 1mo` + `backup --keep 14` + `sync_timescale`; mensual `--verify-restore`.
+#### A. Operación continua local (Fase 5 operativa)
+1. **Rutina operativa local y metas activas:**
+   - Activar `docker compose --profile always-on up -d watcher` (o `--once` programado) tras el cierre de bolsas (`18:30 America/Lima`).
+   - Programar en el host (cron / Task Scheduler / systemd timers): `sync_market_multi --period 5d` → `ingest_personal` (cuando haya nuevos CSV en `inbox/`) → `data_health --include-research --journal-db /data/state/journal.db`; semanal `--period 1mo` + `backup --keep 14` + `sync_timescale`; mensual `--verify-restore`.
    - **Prioridad financiera actual del gate:** reponer el colchón de liquidez (actualmente `~2.5–2.9` meses frente a los `6` meses obligatorios que hoy activan `REPONER_LIQUIDEZ`) y monitorear la cohorte `cohorte_1500_2026_12` en sus cortes de 30, 60, 90 y 120 días.
 
 #### B. Fase 6: Validación en *Paper Trading* y *Shadow Mode* (Meses 4–7)
@@ -162,10 +159,10 @@ fin-agent/
 
 ### Criterios de aceptación globales
 - [x] Conversión, valoración *mark-to-market*, gate FX por par y simuladores operando nativamente en `PEN` (*fail-closed*).
-- [x] Políticas y skills (`politica.yaml`, `politica_inversion.md`, `objetivo.yaml`, `contratos.yaml`, `decision.yaml`) alineadas tras aprobar **D1–D9**.
+- [x] Políticas y skills (`politica.yaml`, `politica_inversion.md`, `objetivo.yaml`, `contratos.yaml`, `decision.yaml`) alineadas tras aprobar **D1–D10**.
 - [x] Aislamiento de credenciales (`.env`, `.env.llm`, `.env.broker`), respaldo cifrado con `--verify-restore` verificado en vivo y TimescaleDB (`cagg_sector_daily`) operativo en vivo.
+- [x] `src/jobs/watcher.py` y `src/agent/main.py` implementados y probados en Docker.
 - [x] Suite automatizada al 100% en verde (`docker compose build test && docker compose run --rm test`).
-- [ ] `src/jobs/watcher.py` y `src/agent/main.py` implementados y probados en Docker.
 - [ ] 3 meses validados en IBKR *Paper Trading* (`--execute --confirm-hash`) con costos y spreads auditados.
 - [ ] Operación continua 24/7 en VPS tras restauración verificada y acceso exclusivo vía Tailscale.
 

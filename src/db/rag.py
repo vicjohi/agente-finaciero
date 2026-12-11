@@ -218,6 +218,19 @@ def _infer_category(path: Path) -> str:
     return "documento"
 
 
+def _infer_sensitivity(path: Path) -> str:
+    parts_lower = {p.lower() for p in path.resolve().parts}
+    return "private" if "inbox" in parts_lower else "public"
+
+
+def _is_private_record(row: dict[str, Any]) -> bool:
+    sens = str(row.get("sensitivity") or "").strip().lower()
+    if sens == "private":
+        return True
+    src = str(row.get("source") or "").replace("\\", "/").lower()
+    return "/inbox/" in src or src.startswith("inbox/")
+
+
 def _resolve_lancedb_path(lancedb_path: str | Path | None = None) -> Path:
     raw = lancedb_path or os.getenv("LANCEDB_PATH") or DEFAULT_LANCEDB_PATH
     return Path(raw)
@@ -297,6 +310,7 @@ def _upsert_text_entries(
                     "source": source,
                     "filename": entry["filename"],
                     "category": entry["category"],
+                    "sensitivity": entry.get("sensitivity", "public"),
                     "doc_date": entry["doc_date"],
                     "indexed_at": now_iso,
                     "content_hash": content_hash,
@@ -329,6 +343,7 @@ def index_documents(
     chunk_size: int = 800,
     overlap: int = 120,
     dry_run: bool = False,
+    sensitivity: str | None = None,
 ) -> dict[str, int]:
     """Indexa archivos Markdown/PDF/TXT en LanceDB de forma idempotente."""
     entries: list[dict[str, str]] = []
@@ -347,6 +362,7 @@ def index_documents(
                 "source": str(path.resolve()),
                 "filename": path.name,
                 "category": _infer_category(path),
+                "sensitivity": sensitivity or _infer_sensitivity(path),
                 "doc_date": doc_date,
                 "text": text,
             }
@@ -375,6 +391,7 @@ def index_text_document(
     chunk_size: int = 800,
     overlap: int = 120,
     dry_run: bool = False,
+    sensitivity: str = "public",
 ) -> dict[str, int]:
     """Indexa un documento en memoria (ej. post-mortem) en LanceDB sin duplicar."""
     if not _SAFE_CATEGORY_RE.match(category):
@@ -386,6 +403,7 @@ def index_text_document(
                 "source": source,
                 "filename": filename,
                 "category": category,
+                "sensitivity": sensitivity,
                 "doc_date": resolved_date,
                 "text": text,
             }
@@ -408,6 +426,7 @@ def search_documents(
     max_doc_date: str | None = None,
     table_name: str = DEFAULT_TABLE_NAME,
     embedder: TextEmbedder | None = None,
+    exclude_private: bool = False,
 ) -> list[dict[str, Any]]:
     """Realiza una búsqueda semántica en LanceDB con filtro opcional point-in-time."""
     load_dotenv()
@@ -450,9 +469,12 @@ def search_documents(
         except TypeError:
             search_req = search_req.where(expr)
 
-    rows = search_req.limit(int(top_k)).to_list()
+    fetch_limit = int(top_k) * 3 if exclude_private else int(top_k)
+    rows = search_req.limit(fetch_limit).to_list()
     results: list[dict[str, Any]] = []
     for row in rows:
+        if exclude_private and _is_private_record(row):
+            continue
         doc_date = str(row.get("doc_date", ""))[:10]
         if cutoff_date is not None and doc_date and doc_date > cutoff_date:
             continue
@@ -461,6 +483,7 @@ def search_documents(
                 "source": row.get("source", ""),
                 "filename": row.get("filename", ""),
                 "category": row.get("category", ""),
+                "sensitivity": row.get("sensitivity", "public"),
                 "doc_date": row.get("doc_date", ""),
                 "content_hash": row.get("content_hash", ""),
                 "chunk_index": int(row.get("chunk_index", 0)),
@@ -468,4 +491,6 @@ def search_documents(
                 "distance": float(row.get("_distance", 0.0)),
             }
         )
+        if len(results) >= int(top_k):
+            break
     return results

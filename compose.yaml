@@ -60,7 +60,7 @@ services:
     <<: *base
     env_file: *env-common
     profiles: [sync]
-    command: [python, -m, src.jobs.sync_market]
+    command: [python, -m, src.jobs.sync_market_multi, --period, 5d]
     volumes:
       - market_data:/data/market
       - ./config:/app/config:ro

@@ -97,7 +97,7 @@ def test_politica_yaml_estructura_y_limites() -> None:
     assert data["banda_rebalanceo"] == pytest.approx(0.05)
     assert data["liquidez_meses_gasto"] == 6
     assert 0 < data["ter_max"] <= 0.0025
-    assert 0 < data["costo_operacion_max_pct"] <= 0.005
+    assert 0 < data["costo_operacion_max_pct"] <= 0.0065
 
     universo = data.get("universo_etfs", [])
     assert 10 <= len(universo) <= 15

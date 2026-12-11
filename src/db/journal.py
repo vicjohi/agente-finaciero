@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS paper_orders (
     estimated_cost_base REAL NOT NULL DEFAULT 0.0,
     amount_usd REAL,
     fx_pen_usd REAL,
+    proposal_hash TEXT NOT NULL DEFAULT '',
     broker_order_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT ''
@@ -276,6 +277,10 @@ def init_journal_db(db_path: str | Path | None = None) -> Path:
             conn.execute("ALTER TABLE paper_orders ADD COLUMN amount_usd REAL;")
         if "fx_pen_usd" not in existing_cols:
             conn.execute("ALTER TABLE paper_orders ADD COLUMN fx_pen_usd REAL;")
+        if "proposal_hash" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE paper_orders ADD COLUMN proposal_hash TEXT NOT NULL DEFAULT '';"
+            )
         conn.execute("PRAGMA journal_mode=DELETE;")
     return resolved
 
@@ -468,6 +473,7 @@ def log_paper_order(
     estimated_cost_base: float = 0.0,
     amount_usd: float | None = None,
     fx_pen_usd: float | None = None,
+    proposal_hash: str = "",
     bloque: str = "",
     broker_order_id: str = "",
     status: str = "dry_run",
@@ -484,9 +490,9 @@ def log_paper_order(
             INSERT INTO paper_orders (
                 timestamp, decision_id, mode, dry_run, ticker, bloque,
                 action, quantity, amount_base, estimated_cost_base,
-                amount_usd, fx_pen_usd, broker_order_id, status, reason
+                amount_usd, fx_pen_usd, proposal_hash, broker_order_id, status, reason
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -501,12 +507,70 @@ def log_paper_order(
                 float(estimated_cost_base),
                 float(amount_usd) if amount_usd is not None else None,
                 float(fx_pen_usd) if fx_pen_usd is not None else None,
+                proposal_hash.strip(),
                 broker_order_id.strip(),
                 status.strip(),
                 reason.strip(),
             ),
         )
         return int(cursor.lastrowid)
+
+
+def has_executed_proposal_hash(
+    db_path: str | Path | None,
+    proposal_hash: str,
+) -> bool:
+    """Devuelve True si el proposal_hash ya tuvo ejecución real/parcial previa en journal.db."""
+    target = str(proposal_hash or "").strip()
+    if not target:
+        return False
+    resolved = _resolve_journal_path(db_path)
+    if not resolved.exists():
+        return False
+    excluded_order_statuses = (
+        "blocked_policy",
+        "blocked_gate",
+        "blocked_duplicate",
+        "rejected_broker",
+        "cancelled",
+        "apicancelled",
+        "inactive",
+        "rejected",
+    )
+    with _connect_journal(resolved, read_only=True) as conn:
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(paper_orders);").fetchall()
+        }
+        if "proposal_hash" in cols:
+            placeholders = ",".join("?" for _ in excluded_order_statuses)
+            order_hit = conn.execute(
+                f"""
+                SELECT 1 FROM paper_orders
+                WHERE dry_run = 0
+                  AND proposal_hash = ?
+                  AND lower(status) NOT IN ({placeholders})
+                LIMIT 1
+                """,
+                (target, *excluded_order_statuses),
+            ).fetchone()
+            if order_hit is not None:
+                return True
+
+        dec_rows = conn.execute(
+            """
+            SELECT metrics_json FROM decisions
+            WHERE status IN ('executed_paper', 'partial_paper')
+            """
+        ).fetchall()
+        for row in dec_rows:
+            try:
+                metrics = json.loads(row["metrics_json"] or "{}")
+            except Exception:
+                continue
+            if isinstance(metrics, dict) and str(metrics.get("proposal_hash", "")).strip() == target:
+                return True
+    return False
 
 
 def get_recent_paper_orders(
