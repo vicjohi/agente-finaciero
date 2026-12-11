@@ -289,6 +289,10 @@ def test_p0_3_compose_isolates_credentials_and_removes_default_password() -> Non
     assert ".env.broker" in _paths("executor")
     assert ".env.llm" not in _paths("executor")
     assert ".env.broker" in _paths("ib-gateway")
+    ib_env = services["ib-gateway"].get("environment") or {}
+    assert "TWS_USERID" not in ib_env
+    assert "TWS_PASSWORD" not in ib_env
+    assert ib_env.get("TRADING_MODE") == "paper"
     for svc in ("ingest", "simulator", "sync", "convert", "backup", "analytics-sync"):
         assert ".env.llm" not in _paths(svc)
         assert ".env.broker" not in _paths(svc)

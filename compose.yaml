@@ -106,9 +106,7 @@ services:
     profiles: [broker]
     restart: unless-stopped
     environment:
-      TWS_USERID: ${IBKR_USER:-}
-      TWS_PASSWORD: ${IBKR_PASS:-}
-      TRADING_MODE: ${IBKR_MODE:-paper}
+      TRADING_MODE: paper
     expose:
       - "4004"
     networks:
