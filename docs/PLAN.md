@@ -1,408 +1,199 @@
-# Agente financiero personal: plan v3.2 con Docker (Local a VPS)
+# Plan Maestro Unificado: `fin-agent` v4.0 (Moneda Base `PEN`, Docker Local → VPS)
 
-*Versión 3.2 · 5 de diciembre de 2026 · Integra arquitectura en contenedores, blindaje de seguridad, simulación pre-orden (`vectorbt`), conexión a bolsas vía IBKR (*Paper Trading*) y ruta de migración de PC local a VPS 24/7. No es asesoría financiera ni tributaria.*
+*Versión 4.0 · 10 de diciembre de 2026 · Consolida `PLAN.md` (v3.2), `PLAN_PEN.md` (V1), `PLAN_PEN_V2.md` (V2) y `EVALUACION_2026-12-09.md` (Olas 1–5, Nivel 3 D1–D9 y P3) en un único documento maestro alineado con el código vigente del repositorio. No es asesoría financiera ni tributaria.*
 
-## 1. Principios de diseño
+---
 
-1. **Python calcula, el LLM explica.** Ninguna cifra sale del modelo: sale de funciones puras o de consultas SQL.
-2. **Tokens mínimos, no cero.** Embeddings locales con carga diferida (*lazy loading*), consultas SQL sobre vistas en vez de tablas enteras, modelo ligero para clasificar y un tope mensual. El LLM queda detrás de una sola función (`llm.ask()`) para poder cambiarlo por Ollama.
-3. **La política es código.** El texto guía al modelo en el *system prompt* y un validador en Python (`validator.py`) rechaza cualquier propuesta que viole los límites de `politica.yaml`.
-4. **Simular antes de ejecutar.** Ninguna operación llega al bróker sin pasar primero por una simulación determinista (*what-if* de pesos, comisiones, spread y *drawdown*) y confirmación humana explícita.
-5. **Mínimo privilegio.** Cada contenedor monta solo los datos que necesita, corre sin `root` ni capacidades de kernel, y el agente jamás tiene credenciales de ejecución real.
-6. **Portabilidad Local → VPS.** El mismo `compose.yaml` corre al encender tu PC local al inicio y se traslada a un VPS 24/7 sin reescribir código.
+## 1. Principios rectores y convención `PEN`
 
-## 2. Qué aporta Docker y qué no
+### 1.1 Seis invariantes de arquitectura
+1. **Python calcula, el LLM explica.** Todo cálculo de pesos, liquidez, costos, métricas (`PyPortfolioOpt`), backtesting (`vectorbt`) y validación (`config/politica.yaml`) vive en funciones deterministas dentro de `src/engine/`.
+2. **Tokens mínimos, puerta única al LLM.** Embeddings locales (`BAAI/bge-m3`) con carga diferida (*lazy loading* y `HF_HUB_OFFLINE=1`), consultas SQL sobre vistas `v_*`, modelo ligero para tareas simples y corte por presupuesto mensual (`MONTHLY_TOKEN_BUDGET`). Toda llamada pasa por `src/agent/llm.py` (`ask()`).
+3. **La política es código.** `config/politica_inversion.md` guía al modelo en el *system prompt*, `config/politica.yaml` y `config/objetivo.yaml` se validan deterministamente en `src/engine/validator.py`, y el control previo en `src/engine/decision_gate.py` manda sobre la recomendación.
+4. **Simular antes de ejecutar.** Ninguna operación llega al bróker sin pasar por simulación pre-orden en `PEN` (`vectorbt` con `shift(1)`, costos y spread FX), `decision_gate.can_execute()` y confirmación humana explícita vía `proposal_hash`.
+5. **Mínimo privilegio y aislamiento de secretos.** Cada contenedor monta solo los volúmenes que necesita, corre como `USER app` (UID `10001`), `read_only: true`, `tmpfs: [/tmp]` y `cap_drop: [ALL]`. Los secretos están separados entre `.env`, `.env.llm` y `.env.broker`, y ningún monto personal sale hacia proveedores LLM externos.
+6. **Portabilidad Local → VPS.** El mismo `compose.yaml` opera en PC local y migra a VPS Linux 24/7 sin reescribir código.
 
-* **Aporta:** entorno idéntico entre tu PC local y el futuro VPS (`torch` y `sentence-transformers` son delicados con las versiones), aislamiento del sistema, privilegios mínimos por tarea, integración limpia con `ib-gateway` y pruebas repetibles.
-* **No aporta:** no reduce tokens, no impide enviar datos sensibles a la API si el código lo hace y no hace falta levantar Redis ni servicios administrados de pago; el núcleo transaccional corre en SQLite y LanceDB, y PostgreSQL + TimescaleDB entra solo como capa analítica opcional en Docker propio (perfil `analytics` en Fase 8).
+### 1.2 Qué aporta Docker y qué no
+- **Aporta:** entorno reproducible (`torch` CPU-only + `sentence-transformers` + `numpy==1.26.4` + `vectorbt==0.26.2`), aislamiento de privilegios y red (`broker_net` interna), integración segura con `ib-gateway` y pruebas offline repetibles (`docker compose build test && docker compose run --rm test`).
+- **No aporta ni autoriza:** no reduce tokens por sí solo ni impide fugas si el prompt expone montos (por eso la redacción en `orchestrator.py`); no se agregan Redis ni servicios administrados de pago. El núcleo transaccional corre en SQLite (`market.db`, `personal.db`, `journal.db`) + LanceDB, y PostgreSQL + TimescaleDB entra únicamente como capa analítica opcional en Docker propio (perfil `analytics`).
 
-## 3. Arquitectura y comunicación con bolsas
+### 1.3 Convención única de tipo de cambio (`PEN` como moneda base)
+> Todo se **mide, decide y reporta en soles (`PEN`)**. El dólar (`USD`) es únicamente moneda de cotización de los ETFs y se convierte en el borde (`src/engine/fx.py`).
 
-Un agente personal no se conecta directamente a bolsas (NYSE, Nasdaq, LSE, BVL); usa **dos capas separadas**:
-* **Capa de Datos (lectura):** `yfinance`, `FRED` y extractos de brókers locales (`ingest`).
-* **Capa de Bróker (precios en vivo y ejecución):** **Interactive Brokers (IBKR)** mediante el contenedor `ib-gateway` y la librería Python `ib_async`, permitiendo operar ETFs de EE. UU. y ETFs acumulativos UCITS (Europa/Irlanda) desde una sola API. Arranca estrictamente en modo **`paper` (dinero ficticio)**.
+- En `market.db` (`fx_rates`, `base_currency='PEN'`, `quote_currency='USD'`): **`fx_pen_usd` = US$ por 1 S/** (también soporta inversión determinista desde `USD/PEN` sin *look-ahead bias*).
+- `precio_pen = precio_usd / fx_pen_usd` · `valor_pen = valor_usd / fx_pen_usd`.
+- Comportamiento **fail-closed**: si falta `PEN/USD` o supera `max_antiguedad_dias.fx` de `config/decision.yaml`, `get_usd_per_pen()` y `prices_in_base()` lanzan `FxUnavailableError` / `FxStaleError` (nunca `1.0` ni precios USD sin convertir).
 
-| Servicio | Función | Cuándo corre | Acceso a datos |
+---
+
+## 2. Gobernanza evolutiva y decisiones Nivel 3 vigentes (`D1–D9`)
+
+### 2.1 Matriz de 3 niveles (`config/governance_evolucion.yaml`)
+- **Nivel 1 (Autónomo):** sincronización idempotente de `market.db`/TimescaleDB, mapas de calor, registros en `journal.db` (`data_health_log`, `decisions`, `llm_usage`, `simulation_reviews`) y lecciones/hipótesis en LanceDB.
+- **Nivel 2 (Propuesta validada por evidencia + tests):** cambios en `config/rubros.yaml`, `.agents/skills/*/SKILL.md` y playbooks sectoriales tras evidencia repetida y con `docker compose build test && docker compose run --rm test` en verde.
+- **Nivel 3 (Confirmación humana obligatoria):** modificaciones a `config/politica.yaml`, `config/politica_inversion.md`, `config/objetivo.yaml`, `config/decision.yaml`, `config/contratos.yaml`, `AGENTS.md`, `IBKR_MODE` y cualquier orden real.
+
+### 2.2 Decisiones de Nivel 3 aprobadas y aplicadas (`D1–D9`)
+| ID | Decisión aprobada | Implementación vigente |
+| --- | --- | --- |
+| **D1** | Moneda base `PEN` unificada en política y docs | `config/politica.yaml` (`moneda_base: PEN`) y `config/politica_inversion.md` alineados (`USD` solo como cotización de ETFs). |
+| **D2** | Tope de costo incluye spread FX | `costo_operacion_max_pct: 0.005` (`0.50%`) y `costo_operacion_incluye_fx: true` en `config/politica.yaml`. |
+| **D3** | Fricción en aportes pequeños | `aporte_minimo_pen: 2500`; el gate devuelve `NO_ACTUAR` (acumular) si el aporte es menor o el costo con mínimo USD supera el tope. |
+| **D4** | Colchón de liquidez (6 meses en PEN) | `liquidez_meses_gasto: 6` y `liquidez.haircut_etf_usd_pct: 0.10` (`IB01` en USD cuenta al `90%`). |
+| **D5** | Fuente FX y spread cambiario | Serie BCRP Venta (`PD04638PD`) + `yfinance` en `config/mercados.yaml`; `fx.spread_pct: 0.0035` en `config/politica.yaml`. |
+| **D6** | Cartera objetivo explícita y válida | `config/objetivo.yaml` (`VWRA 0.66`, `AGGU 0.20`, `IUIT 0.045`, `DTLA 0.045`, `IGLN 0.05` — ≥ 10% satélites, núcleo ≤ 90%) validado al cargar por `validator.load_target_portfolio()` y compartido por `orchestrator` y `run_paper`. |
+| **D7** | Privacidad en LLM externo | `DEFAULT_LLM_PROVIDER = "hybrid"`; si el proveedor es externo, `orchestrator._sanitize_payload_for_external_llm()` redacta saldos/patrimonio/montos y envía solo pesos, meses de liquidez y estado del gate. |
+| **D8** | Costos unificados con mínimo por orden | Sección única `costos` en `config/politica.yaml` (`fee_pct: 0.001`, `slippage_pct: 0.0005`, `min_fee_usd: 1.0`), leída por `optimizer.py`, `simulator.py`, `batch_sweep.py`, `forward_cohort.py`, `simulation_lab.py` y `run_paper.py`. |
+| **D9** | Órdenes enteras y rotación | `config/contratos.yaml` para 12 ETFs UCITS (`exchange: SMART`, `primaryExchange: LSEETF`, `allow_fractional: false`, `limit_buffer_pct: 0.005`, órdenes `LMT`), con efectivo residual contabilizado (`residual_cash_base`). |
+
+> **Nota tributaria:** los ETFs domiciliados en EE. UU. usados en el laboratorio sectorial (`config/rubros.yaml`) tienen tratamiento fiscal y retención de dividendos distintos a los UCITS domiciliados en Irlanda (`config/politica.yaml`). Verificar con contador antes de promover cualquier ETF de investigación a la política.
+
+---
+
+## 3. Arquitectura Docker, aislamiento de secretos y bases de datos
+
+### 3.1 Servicios y perfiles (`compose.yaml`)
+Todos los servicios operativos heredan `&base` (`read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, `security_opt: ['no-new-privileges:true']`, `HF_HUB_OFFLINE: '1'`):
+
+| Servicio | Perfil | Comando / Imagen fijada | Acceso a datos y red |
 | --- | --- | --- | --- |
-| `agent` | Agente en consola | Bajo demanda | `market` y `personal` en `:ro`; `state` en lectura/escritura |
-| `simulator` | Simulación pre-orden (*what-if* y *backtest*) | Bajo demanda / invocado antes de operar | `market` y `personal` en `:ro`; `state` en `:ro` |
-| `sync` | Precios (`yfinance`) y macro (`FRED`) | Tarea programada (PC o VPS) | Escribe solo `market` |
-| `ingest` | Documentos y extractos bancarios/bróker local | Bajo demanda | Escribe `personal` y `state`; `inbox` en `:ro` |
-| `watcher` | Monitoreo de bandas de rebalanceo y alertas | Al prender PC / 24/7 en VPS (`unless-stopped`) | `market` y `personal` en `:ro` |
-| `executor` | Ejecución segura en Paper Trading (`decision_gate` + `validator`) | Bajo demanda (`broker`) | `market` y `personal` en `:ro`; `state` en lectura/escritura; red `broker_net` |
-| `ib-gateway` | Puente API a bolsas vía Interactive Brokers | Perfil `broker` (por defecto `TRADING_MODE=paper`) | Sin acceso a tus bases SQLite; red `broker_net` |
-| `fetch-models` | Descarga los embeddings una vez | Una vez | Escribe solo `hf_cache` |
-| `test` | `pytest` sin datos reales | Bajo demanda | Ninguno |
-| `ollama` (opcional) | LLM local | Perfil `local-llm` | Volumen propio |
+| `test` | `test` | `python -m pytest -q -o cache_dir=/tmp/.pytest_cache` | Sin `env_file`, sin volúmenes persistentes |
+| `fetch-models` | `setup` | `python -m src.jobs.fetch_models` (`HF_HUB_OFFLINE: '0'`) | `hf_cache:/hf` |
+| `sync` | `sync` | `python -m src.jobs.sync_market` (soporta `sync_market_multi`) | `market_data:/data/market`, `./config:/app/config:ro` |
+| `convert` | `convert` | `python -m src.jobs.convert_bank_csv` | `./inbox:/inbox`, `./config:/app/config:ro` (sin DBs) |
+| `ingest` | `ingest` | `python -m src.jobs.ingest_personal` | `personal_data`, `market_data:ro`, `agent_state`, `hf_cache:ro`, `./inbox:ro`, `./config:ro` |
+| `agent` | `agent` | `python -m src.agent.main` | `.env` + `.env.llm`; `market_data:ro`, `personal_data:ro`, `agent_state`, `hf_cache:ro`, `./config:ro` |
+| `simulator` | `sim` | `python -m src.engine.simulator` | `market_data:ro`, `personal_data:ro`, `agent_state:ro`, `./config:ro` |
+| `backup` | `backup` | `python -m src.jobs.backup` | `market_data:ro`, `personal_data:ro`, `agent_state:ro`, `./backups:/backups` |
+| `executor` | `broker` | `python -m src.jobs.run_paper` | `.env` + `.env.broker`; `market_data:ro`, `personal_data:ro`, `agent_state`, red interna `broker_net` |
+| `ib-gateway` | `broker` | `ghcr.io/gnzsnz/ib-gateway:10.30.1s` (`TRADING_MODE: paper`) | `.env.broker` (`TWS_USERID`, `TWS_PASSWORD`); redes `broker_net` + `egress` (`expose: 4004`), sin SQLite |
+| `timescaledb` | `analytics` | `timescale/timescaledb:2.17.2-pg16` (`127.0.0.1:5432`) | Exige `TIMESCALE_PASSWORD`; `timescale_data` + `./sql/timescaledb/init.sql:ro` |
+| `analytics-sync` | `analytics` | `python -m src.jobs.sync_timescale` | `market_data:ro`, `./config:ro`, depende de `timescaledb` healthy (`personal.db` nunca replicada) |
+| `ollama` | `local-llm` | `ollama/ollama:0.5.4` (`127.0.0.1:11434`) | Volumen `ollama:/root/.ollama` |
+| `watcher` | `always-on` | `python -m src.jobs.watcher` *(Fase 5 pendiente)* | `market_data:ro`, `personal_data:ro`, `./config:ro` |
 
-### Volúmenes con nombre
+### 3.2 Aislamiento de variables de entorno y respaldos
+- **`.env`** ([`.env.example`](../.env.example)): configuración común sin secretos de LLM ni bróker (`LLM_PROVIDER=hybrid`, `OLLAMA_TIMEOUT_SECONDS`, `MONTHLY_TOKEN_BUDGET`, `AGE_PUBLIC_KEY`, `TZ=America/Lima`, `TIMESCALE_PASSWORD`).
+- **`.env.llm`** ([`.env.llm.example`](../.env.llm.example)): `GEMINI_API_KEY` montado **solo** en `agent`.
+- **`.env.broker`** ([`.env.broker.example`](../.env.broker.example)): `TWS_USERID`, `TWS_PASSWORD`, `TRADING_MODE=paper`, `IBKR_MODE=paper` montado **solo** en `ib-gateway` y `executor` (`compose.yaml` no define `TWS_USERID`/`TWS_PASSWORD` en `environment` para no sobrescribir `.env.broker` desde `.env`).
+- **SQLite compatible con `:ro`:** `PRAGMA journal_mode=DELETE;` obligatorio en `market.db`, `personal.db` y `journal.db`.
+- **Respaldos (`src/jobs/backup.py`):** SQLite Backup API (`market.db`, `personal.db`, `journal.db`) + LanceDB cifrados con `age` (`pyrage`), retención `--keep 14` y verificación `--verify-restore` pasando `AGE_SECRET_KEY` únicamente en memoria/sesión (`-e AGE_SECRET_KEY`).
 
-* `market_data`: `market.db` (precios, tipo de cambio, macro).
-* `personal_data`: `personal.db` (transacciones, saldos, presupuestos).
-* `agent_state`: `journal.db` (diario de decisiones, órdenes propuestas y `llm_usage`) y `lancedb/` (base vectorial).
-* `hf_cache`: modelos de embeddings. Tras la primera descarga, `HF_HUB_OFFLINE=1`.
+---
 
-**Red y aislamiento:** `ib-gateway` solo escucha dentro de la red interna de Docker (nunca expuesto a internet). Si añades una interfaz web en el futuro, publícala únicamente en `127.0.0.1` (y en VPS, accede solo mediante VPN privada como **Tailscale**).
-
-## 4. Estructura del repositorio
+## 4. Estructura vigente del repositorio
 
 ```text
 fin-agent/
-├── compose.yaml
-├── Dockerfile
-├── .dockerignore            # .env, data, backups, .git
-├── .env.example
-├── requirements.txt         # versiones fijadas + índice CPU de PyTorch
+├── AGENTS.md / README.md / Dockerfile / compose.yaml / requirements.txt
+├── .env.example / .env.llm.example / .env.broker.example
+├── docs/PLAN.md                         # Único plan maestro vigente (v4.0)
 ├── config/
-│   ├── politica_inversion.md   # siempre en el system prompt
-│   └── politica.yaml           # versión máquina para el validador
-├── inbox/                   # extractos bancarios, BVL y PDFs por ingerir
-├── backups/                 # fuera de git (copias cifradas con age/gpg)
+│   ├── politica.yaml / politica_inversion.md / objetivo.yaml / contratos.yaml
+│   ├── decision.yaml / mercados.yaml / categorias_bancos.yaml
+│   └── rubros.yaml / governance_evolucion.yaml
+├── sql/timescaledb/init.sql             # Hipertablas + cagg_sector_daily + política 1d
 ├── src/
-│   ├── db/
-│   │   ├── schema.py           # tablas, restricciones UNIQUE, vistas v_* y :ro
-│   │   ├── journal.py          # decisiones, alertas, paper_orders, simulaciones e hipótesis
-│   │   ├── rag.py              # LanceDB + lazy loading de bge-m3
-│   │   └── timescale.py        # sincronización :ro hacia TimescaleDB y mapas de calor
-│   ├── engine/
-│   │   ├── decision_gate.py    # calidad de datos, estado previo y proposal_hash/can_execute
-│   │   ├── optimizer.py        # rebalanceo y métricas PyPortfolioOpt
-│   │   ├── simulator.py        # simulación pre-orden (vectorbt + costos + estrés)
-│   │   ├── simulation_lab.py   # laboratorio PEN->USD, post-mortem y benchmark/no-actuar
-│   │   └── validator.py
-│   ├── broker/
-│   │   ├── ibkr_client.py      # conexión ib_async (paper por defecto, puertos 4002/4004/7497)
-│   │   └── paper_executor.py   # valida, exige can_execute y registra en paper_orders
-│   ├── agent/
-│   │   ├── llm.py              # única puerta al LLM (gemini | ollama | hybrid) y llm_usage
-│   │   ├── orchestrator.py     # estado :ro + gate + RAG en <fuente_referencia> + llm.ask()
-│   │   └── hybrid_review.py    # hipótesis local (Ollama) + crítica (Gemini) + RAG
-│   └── jobs/
-│       ├── sync_market.py
-│       ├── ingest_personal.py  # deduplicación por tx_hash y modo --dry-run
-│       ├── run_paper.py        # flujo dry-run -> --execute --confirm-hash (perfil broker)
-│       ├── sim_lab.py
-│       ├── review_hypothesis.py
-│       ├── sync_timescale.py
-│       ├── watcher.py          # alertas de desvío de bandas (Telegram/consola)
-│       ├── backup.py           # SQLite Backup API + cifrado age
-│       └── fetch_models.py
-└── tests/
-```
-
-## 5. Dockerfile, compose y variables
-
-### `requirements.txt` (resolución única de PyTorch CPU)
-
-```text
---extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.6.0+cpu
-sentence-transformers==3.3.1
-google-genai==1.5.0
-lancedb==0.17.0
-pyarrow==18.1.0
-pandas==2.2.3
-yfinance==1.8.0
-fredapi==0.5.2
-pyportfolioopt==1.5.6
-vectorbt==0.26.2
-ib-async==1.0.3
-pyyaml==6.0.2
-python-dotenv==1.0.1
-pyrage==1.4.0
-psycopg[binary]==3.2.6
-pytest==8.3.4
-```
-
-### `Dockerfile` (multi-etapa, usuario sin privilegios)
-
-```dockerfile
-FROM python:3.12-slim AS builder
-RUN python -m venv /opt/venv
-ENV PATH=/opt/venv/bin:$PATH
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-FROM python:3.12-slim
-ENV PATH=/opt/venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_HOME=/hf
-COPY --from=builder /opt/venv /opt/venv
-RUN useradd -m -u 10001 app && mkdir -p /data/market /data/personal /data/state /hf && chown -R app /data /hf
-WORKDIR /app
-COPY src ./src
-COPY tests ./tests
-USER app
-```
-
-### `compose.yaml`
-
-```yaml
-name: fin-agent
-
-x-base: &base
-  image: fin-agent:local
-  build: .
-  env_file: .env
-  environment:
-    TZ: ${TZ:-UTC}
-    HF_HUB_OFFLINE: '1'
-  read_only: true
-  tmpfs: [/tmp]
-  cap_drop: [ALL]
-  security_opt: ['no-new-privileges:true']
-
-services:
-  agent:
-    <<: *base
-    profiles: [agent]
-    command: [python, -m, src.agent.main]
-    stdin_open: true
-    tty: true
-    volumes:
-      - market_data:/data/market:ro
-      - personal_data:/data/personal:ro
-      - agent_state:/data/state
-      - hf_cache:/hf:ro
-      - ./config:/app/config:ro
-
-  simulator:
-    <<: *base
-    profiles: [sim]
-    command: [python, -m, src.engine.simulator]
-    volumes:
-      - market_data:/data/market:ro
-      - personal_data:/data/personal:ro
-      - agent_state:/data/state:ro
-      - ./config:/app/config:ro
-
-  sync:
-    <<: *base
-    profiles: [sync]
-    command: [python, -m, src.jobs.sync]
-    volumes:
-      - market_data:/data/market
-      - ./config:/app/config:ro
-
-  ingest:
-    <<: *base
-    profiles: [ingest]
-    command: [python, -m, src.jobs.ingest]
-    volumes:
-      - personal_data:/data/personal
-      - agent_state:/data/state
-      - hf_cache:/hf:ro
-      - ./inbox:/inbox:ro
-      - ./config:/app/config:ro
-
-  watcher:
-    <<: *base
-    profiles: [always-on]
-    command: [python, -m, src.jobs.watcher]
-    restart: unless-stopped
-    volumes:
-      - market_data:/data/market:ro
-      - personal_data:/data/personal:ro
-      - ./config:/app/config:ro
-
-  ib-gateway:
-    image: ghcr.io/gnzsnz/ib-gateway:stable
-    profiles: [broker]
-    restart: unless-stopped
-    environment:
-      TWS_USERID: ${IBKR_USER}
-      TWS_PASSWORD: ${IBKR_PASS}
-      TRADING_MODE: ${IBKR_MODE:-paper}
-    expose:
-      - "4004"
-
-  fetch-models:
-    <<: *base
-    profiles: [setup]
-    command: [python, -m, src.jobs.fetch_models]
-    environment:
-      TZ: ${TZ:-UTC}
-      HF_HUB_OFFLINE: '0'
-    volumes:
-      - hf_cache:/hf
-
-  test:
-    <<: *base
-    profiles: [test]
-    command: [python, -m, pytest, -q]
-
-  ollama:
-    image: ollama/ollama
-    profiles: [local-llm]
-    ports: ['127.0.0.1:11434:11434']
-    volumes: [ollama:/root/.ollama]
-
-volumes:
-  market_data:
-  personal_data:
-  agent_state:
-  hf_cache:
-  ollama:
-```
-
-### `.env.example`
-
-```env
-GEMINI_API_KEY=
-FRED_API_KEY=
-LLM_MODEL=gemini-3.8-flash
-LLM_MODEL_LIGHT=gemini-3.5-flash-lite
-EMBEDDING_MODEL=BAAI/bge-m3
-MARKET_DB=/data/market/market.db
-PERSONAL_DB=/data/personal/personal.db
-JOURNAL_DB=/data/state/journal.db
-LANCEDB_PATH=/data/state/lancedb
-MAX_TOOL_CALLS=4
-MONTHLY_TOKEN_BUDGET=500000
-BACKUP_ENCRYPTION_KEY=
-IBKR_USER=
-IBKR_PASS=
-IBKR_MODE=paper
-TELEGRAM_BOT_TOKEN=
-TELEGRAM_CHAT_ID=
-TZ=America/Lima
-```
-
-### Trampas conocidas
-
-* **SQLite y montajes `:ro`:** usa `journal_mode=DELETE` (no `WAL`) en `market.db` y `personal.db` para evitar bloqueos al leer desde volúmenes `:ro`.
-* **Windows:** usa Docker Desktop con backend WSL2 y mantén el repositorio dentro del sistema de archivos de WSL.
-* **Memoria RAM en operación continua (`watcher` / VPS):** mantén *lazy loading* en `vector_store.py` para que `BAAI/bge-m3` (~3–4 GB RAM) solo se cargue en `ingest` o al consultar RAG, dejando el contenedor `watcher` consumiendo menos de 150 MB de RAM.
-
-## 6. Fases de ejecución
-
-### Fase 0: Política y entorno local (Día 1)
-
-* Instala Docker Desktop (WSL2) con inicio automático al encender el PC y activa cifrado de disco (BitLocker o equivalente).
-* Redacta `config/politica_inversion.md` y `config/politica.yaml` definiendo `moneda_base`, benchmark de retorno, KPIs de conducta, límites por bloque, costos máximos y reglas fiscales con vigencia.
-
-```yaml
-# config/politica.yaml
-moneda_base: PEN
-benchmark_retorno: {VWRA: 0.8, BONOS_GLOBAL: 0.2}
-bloques:
-  nucleo:    {min: 0.70, max: 0.90}
-  satelites: {max_total: 0.25, max_por_activo: 0.05}
-banda_rebalanceo: 0.05
-liquidez_meses_gasto: 6
-ter_max: 0.0025
-costo_operacion_max_pct: 0.005
-costo_operacion_incluye_fx: true
-aporte_minimo_pen: 2500
-```
-
-### Fase 1: Contenedores e infraestructura (Semanas 1–2)
-
-* Repositorio con `Dockerfile`, `compose.yaml`, `.dockerignore` y `requirements.txt` con `torch` CPU fijado.
-* `fetch-models` descarga `bge-m3` una vez; luego todo corre con `HF_HUB_OFFLINE=1`.
-* `llm.py` con registro de tokens en `llm_usage` y corte automático en `MONTHLY_TOKEN_BUDGET`.
-
-### Fase 2: Base de conocimiento curada (Semanas 3–4)
-
-* `ingest` indexa *factsheets* de ETFs, reglas fiscales con vigencia y el esquema del diario con metadatos obligatorios.
-* La política vive siempre en el *system prompt*, nunca dependiente del RAG.
-
-### Fase 3: Motor determinista, simulador y pruebas (Semanas 5–8)
-
-* `schema.sql` con vistas consolidadas a `moneda_base` (`v_gasto_mensual`, `v_posiciones`, `v_desviacion_pesos`, `v_patrimonio_consolidado`, `v_consumo_mensual`).
-* `sync` incremental e idempotente + `ingest` con `tx_hash` (`SHA-256` + `UNIQUE`) y modo `--dry-run`.
-* `rebalance.py` (aportes nuevos sin vender) + `validator.py` (cumplimiento estricto de `politica.yaml`).
-* **`simulator.py` (`vectorbt`):** antes de aprobar cualquier operación, simula el escenario *antes vs. después*: nuevos pesos, comisiones de bróker, spread cambiario, impacto fiscal estimado y *drawdown* histórico de la cartera resultante.
-* Pruebas automatizadas en `docker compose run --rm test`.
-
-### Fase 4: Agente con herramientas blindadas (Semanas 9–11)
-
-*Function calling* nativo de `google-genai`:
-1. `consultar_sql(query)`: solo `SELECT` sobre vistas `v_*`, `mode=ro`, `LIMIT` forzado y `sqlite3.Connection.set_authorizer()`.
-2. `buscar_conocimiento(consulta, categoria)`: fragmentos vigentes envueltos en `<fuente_referencia>...</fuente_referencia>`.
-3. `calcular_y_simular_rebalanceo(aporte)`: ejecuta `rebalance.py` → `validator.py` → `simulator.py` y devuelve el reporte de impacto.
-4. `simular_escenario(aporte, tasa, anios)`: proyección determinista.
-5. `registrar_decision(...)`: pide confirmación humana antes de escribir en `journal.db`.
-
-### Fase 5: Operación continua en PC local y mantenimiento (Semana 12+)
-
-* **Al prender el ordenador:** Docker Desktop inicia automáticamente y levanta `watcher` (`restart: unless-stopped`), que revisa al cierre de mercado si algún ETF rompió tu banda de ±5% y envía una alerta por Telegram o consola.
-* **Tareas programadas:** Programador de Tareas de Windows ejecuta `docker compose run --rm sync` cada semana con la opción *"ejecutar lo antes posible si se perdió la hora"*.
-* `review_journal` mensual (proceso a 30/90 días, resultado a 12+ meses) y `backup.py` (SQLite Backup API + cifrado automático con `age`/`gpg`).
-
-### Fase 6: Validación en *Paper Trading* y *Shadow Mode* (Meses 4–7)
-
-* Activa el perfil `broker` (`ib-gateway` en `TRADING_MODE=paper`) y valida durante 3 meses el flujo completo: **alerta de `watcher` → análisis de `agent` → simulación en `simulator.py` → confirmación humana → orden simulada en IBKR Paper**.
-* Audita al cierre del trimestre costos totales, desviación de pesos, tasa de ahorro y consumo de tokens.
-
-### Fase 7: Migración a VPS 24/7 (Opcional, tras validar Fase 6)
-
-Cuando el sistema haya demostrado valor real en tu PC local, migra a un VPS Linux (4–8 GB RAM, ~$6–10/mes):
-1. **Hardening base:** instala Docker, configura firewall (`ufw` cerrando todos los puertos entrantes), deshabilita SSH por contraseña y conecta el VPS a tu red privada mediante **Tailscale** (acceso cero-exposición pública).
-2. **Traslado de datos:** restaura tu último respaldo cifrado (`backup.py`) en los volúmenes Docker del VPS.
-3. **Automatización 24/7:** levanta `docker compose --profile always-on --profile broker up -d` y mueve `sync` y `backup` a `cron` o `systemd timers` del servidor Linux.
-
-## 7. Cronograma
-
-| Tiempo | Entregable | Criterio de aceptación |
-| --- | --- | --- |
-| Día 1 | Docker local, política `.md` y `.yaml` | `hello-world`, `moneda_base` y universo definidos |
-| Semanas 1–2 | Imagen, compose, volúmenes, `ping` | Build desde cero, `torch` CPU y contenedores sin `root` |
-| Semanas 3–4 | Base de conocimiento curada | Búsquedas correctas con vigencia y *lazy loading* |
-| Semanas 5–8 | Motor, `simulator.py`, vistas, `tx_hash` y pruebas | Pruebas verdes y simulación pre-orden verificada a mano |
-| Semanas 9–11 | Agente con 5 herramientas y `set_authorizer()` | Máximo 4 llamadas y tokens registrados |
-| Semana 12+ | `watcher` al inicio del PC, `sync` semanal y respaldos cifrados | 3 semanas seguidas y restauración probada |
-| Meses 4–7 | *Shadow mode* + IBKR *Paper Trading* | Flujo completo validado sin dinero real |
-| Mes 8+ | Migración a VPS 24/7 con Tailscale | Operación continua y alertas automáticas |
-
-## 8. Riesgos y mitigaciones
-
-* **Ejecución accidental con dinero real:** `agent` no tiene acceso de red a `ib-gateway` (aislado en `broker_net` junto a `executor`); `IBKR_MODE` arranca en `paper`; toda orden pasa por `decision_gate.py` (`can_execute` + `proposal_hash`), `simulator.py`, `validator.py` y confirmación humana.
-* **Fuga de datos sensibles a la API:** enviar solo agregados; clasificar con reglas locales; usar créditos de pago en AI Studio.
-* **Inyección de instrucciones:** delimitadores `<fuente_referencia>`, `set_authorizer()` en SQLite y mínimo privilegio por contenedor.
-* **Duplicación de extractos:** `tx_hash` determinista con `UNIQUE` y verificación con `--dry-run`.
-* **Consumo de tokens:** `MAX_TOOL_CALLS`, `MONTHLY_TOKEN_BUDGET` y registro en `llm_usage`.
-* **Exposición en VPS:** cero puertos públicos, acceso exclusivo por Tailscale y respaldos cifrados con `age`/`gpg`.
-
-## 9. Comandos de arranque
-
-```powershell
-# Preparación inicial (PC local)
-docker compose build
-docker compose run --rm fetch-models   # una sola vez, con internet
-docker compose run --rm test
-
-# Operación habitual
-docker compose run --rm sync
-docker compose run --rm ingest --dry-run
-docker compose run --rm ingest
-docker compose run --rm agent
-
-# Simulación pre-orden y modo continuo
-docker compose run --rm simulator
-docker compose --profile always-on up -d        # watcher al iniciar el PC
-docker compose --profile broker up -d           # ib-gateway en modo paper
+│   ├── data/     (providers.py)
+│   ├── db/       (schema.py, journal.py, rag.py, timescale.py)
+│   ├── engine/   (fx.py, validator.py, optimizer.py, decision_gate.py,
+│   │              simulator.py, simulation_lab.py, batch_sweep.py, forward_cohort.py)
+│   ├── broker/   (ibkr_client.py, paper_executor.py)
+│   ├── agent/    (llm.py, orchestrator.py, hybrid_review.py, [main.py PENDIENTE])
+│   └── jobs/     (ask_agent.py, backup.py, convert_bank_csv.py, data_health.py,
+│                  fetch_models.py, ingest_docs.py, ingest_personal.py, ping.py,
+│                  refresh_fx.py, review_hypothesis.py, run_paper.py,
+│                  sector_heatmap.py, sim_lab.py, sync_exogenous.py,
+│                  sync_market.py, sync_market_multi.py, sync_timescale.py,
+│                  [watcher.py PENDIENTE])
+└── tests/        (135 pruebas offline + fixtures sintéticas + validación compose/skills)
 ```
 
 ---
 
-### Fase 8: Capa Analítica TimescaleDB, Agente Híbrido y Evolución de Skills
+## 5. Estado consolidado por fases y hoja de ruta
 
-Extensión modular de bajo costo (100% *self-hosted* en Docker) para convertir a `fin-agent` en un investigador multi-rubro capaz de generar mapas de calor, cruzar señales macro/políticas/climáticas/masas y evolucionar sus propios skills y catálogos bajo gobernanza explícita:
+### 5.1 Lo ya completado y verificado
+- **Fases 0, 1, 2 y 3 — Completadas:** Docker hardened (`app` UID `10001`, `torch` CPU), `BAAI/bge-m3` offline en LanceDB, puerta única `llm.ask()`, SQLite `DELETE` + vistas `v_*`, `tx_hash` idempotente, `validator.py`, `optimizer.py`, `simulator.py`, `decision_gate.py` (`proposal_hash` + `can_execute`), `backup.py` (`--keep 14` y `--verify-restore` probado en vivo).
+- **Fase 8 (Capa analítica y agente híbrido) — Completada y verificada en vivo:** PostgreSQL + TimescaleDB (`sector_prices`, `exogenous_series`, `crowd_sentiment`, `cagg_sector_daily`, política diaria en `timescaledb_information.jobs`), `sector_heatmap` 30d/90d, `hybrid_review.py` y `config/governance_evolucion.yaml`.
+- **Migración `PEN` + Auditoría de cierre (Bloques 1–5 + Olas 1–5 + P3) — Completada y verificada en vivo:**
+  - `src/engine/fx.py` *fail-closed* sin *look-ahead*, `refresh_fx.py` + valoración *mark-to-market* en `personal.db`.
+  - `config/objetivo.yaml` y costos unificados (`costos` + `aporte_minimo_pen`) compartidos con paridad entre `orchestrator.py` y `run_paper.py`.
+  - `config/contratos.yaml` (acciones enteras, `LSEETF`, órdenes `LMT`), Sharpe a 252 días en `vectorbt`, simulación pre-orden en `PEN` con spread FX.
+  - Proveedores múltiples (`yfinance`, `stooq`, BCRP venta `PD04638PD`), `data_health.py` (`America/Lima`, 34 ETFs) + persistencia en `data_health_log`, mediana de liquidez excluyendo mes parcial en `v_liquidez_meses`, y preservación íntegra de la cohorte activa `cohorte_1500_2026_12`.
 
-1. **Capa analítica PostgreSQL + TimescaleDB en Docker propio (perfil `analytics`):**
-   - Servicio `timescaledb` (`timescale/timescaledb:latest-pg16`) expuesto solo en `127.0.0.1:5432` con volumen `timescale_data` e inicialización automática vía `sql/timescaledb/init.sql` (`sector_prices`, `exogenous_series`, `crowd_sentiment`, `event_catalysts`, *continuous aggregate* `cagg_sector_daily` y vistas `v_sector_heatmap` / `v_cross_domain_signals`).
-   - Servicio `analytics-sync` (`python -m src.jobs.sync_timescale`) que lee `market.db` en `:ro` y sincroniza precios y tipo de cambio de forma idempotente hacia TimescaleDB. `personal.db` **nunca** se replica a TimescaleDB (mínimo privilegio y privacidad).
-   - SQLite (`market.db`, `personal.db`, `journal.db`) mantiene `PRAGMA journal_mode=DELETE;` y compatibilidad `:ro`.
+### 5.2 Lo pendiente (Fases 4 cierre, 5, 6 y 7)
 
-2. **Agente híbrido Local (Ollama) + Revisor Externo (Gemini) + RAG:**
-   - Puerta única en `src/agent/llm.py` (`LLM_PROVIDER=hybrid`): Ollama genera borradores/hipótesis locales a costo \$0 en tokens (`ollama:*`, excluidos del corte `MONTHLY_TOKEN_BUDGET`) y Gemini actúa como auditor crítico selectivo (`src/agent/hybrid_review.py`, `src/jobs/review_hypothesis.py`), destilando el consenso en `journal.db` (`hypothesis_reviews`) y LanceDB (`hipotesis_verificada` / `hipotesis_local`).
+#### A. Fase 4 (cierre) y Fase 5: Operación continua local (`always-on` y REPL)
+1. **Implementar `src/jobs/watcher.py` (perfil `always-on`):**
+   - Ejecuta en `:ro` con consumo de RAM `< 150 MB` (sin importar `BAAI/bge-m3`).
+   - Revisa periódicamente `data_health` (`market.db:ro`), meses de liquidez (`v_liquidez_meses` en `personal.db:ro`) y desviación frente a `config/objetivo.yaml` (`banda_rebalanceo: ±5%`).
+   - Emite alertas estructuradas a consola y/o Telegram (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) sin ejecutar órdenes ni escribir en `personal.db`.
+2. **Implementar `src/agent/main.py` (consola interactiva del servicio `agent`):**
+   - Habilita `docker compose --profile agent run --rm agent` como sesión interactiva sobre `orchestrator.answer_question()` respetando `LLM_PROVIDER=hybrid` y `MONTHLY_TOKEN_BUDGET`.
+3. **Rutina operativa local y metas activas:**
+   - Programar en el host (cron / Task Scheduler / systemd timers) tras el cierre diario (~18:30 `America/Lima`): `sync_market_multi --period 5d` → `ingest_personal` (cuando haya nuevos CSV en `inbox/`) → `data_health --include-research --journal-db /data/state/journal.db`; semanal `--period 1mo` + `backup --keep 14` + `sync_timescale`; mensual `--verify-restore`.
+   - **Prioridad financiera actual del gate:** reponer el colchón de liquidez (actualmente `~2.5–2.9` meses frente a los `6` meses obligatorios que hoy activan `REPONER_LIQUIDEZ`) y monitorear la cohorte `cohorte_1500_2026_12` en sus cortes de 30, 60, 90 y 120 días.
 
-3. **Evolución gobernada de skills y catálogos (`config/governance_evolucion.yaml` y `config/rubros.yaml`):**
-   - **Nivel 1 (Autónomo):** sincronización idempotente de datos en `market.db`/TimescaleDB, cálculo de mapas de calor, registros en `journal.db` y lecciones/hipótesis en LanceDB.
-   - **Nivel 2 (Propuesta validada por evidencia + tests):** actualización de `config/rubros.yaml`, `.agents/skills/*/SKILL.md` y playbooks sectoriales cuando existan evidencias repetidas en post-mortems/revisiones híbridas y la suite `docker compose run --rm test` pase en verde.
-   - **Nivel 3 (Confirmación humana obligatoria):** modificación de límites de riesgo en `config/politica.yaml`, reglas estructurales en `AGENTS.md`, cambio de `IBKR_MODE` y cualquier orden real.
+#### B. Fase 6: Validación en *Paper Trading* y *Shadow Mode* (Meses 4–7)
+1. Completar `.env.broker` con tus credenciales paper reales (`TWS_USERID`, `TWS_PASSWORD`, `TRADING_MODE=paper`, `IBKR_MODE=paper`) y verificar login en `ib-gateway` (`docker compose --profile broker up -d ib-gateway`).
+2. Validar en cuenta **paper** la resolución de los 12 contratos UCITS de `config/contratos.yaml` (`SMART` + `primaryExchange: LSEETF`, acciones enteras, órdenes `LMT`).
+3. Ejecutar el flujo completo durante 3 meses en *Shadow Mode*: **`watcher` → `agent` → `simulator.py` → confirmación humana (`--execute --confirm-hash <HASH>`) → orden paper en IBKR**.
+4. Auditar al cierre del trimestre tarifas reales del bróker, spread FX real, desviación de pesos y consumo mensual de tokens.
+
+#### C. Fase 7: Migración a VPS 24/7 (tras validar Fase 6)
+1. Aprovisionar VPS Linux (4–8 GB RAM), instalar Docker, habilitar `ufw` cerrando puertos entrantes públicos, deshabilitar acceso SSH por contraseña y conectar vía **Tailscale** (cero exposición pública; cualquier UI futura solo en `127.0.0.1`).
+2. Restaurar en los volúmenes del VPS el último respaldo cifrado `.tar.gz.age` verificado.
+3. Activar operación continua (`docker compose --profile always-on --profile broker up -d`) y programar `sync_market_multi`, `data_health`, `analytics-sync` y `backup --keep 14` en `cron` o `systemd timers`.
+
+---
+
+## 6. Riesgos, hallazgos operativos y criterios globales
+
+| Riesgo / Hallazgo operativo | Mitigación vigente |
+| --- | --- |
+| Ejecución accidental con dinero real | `agent` sin red `broker_net`; `ibkr_client.py` exige `TRADING_MODE=paper` y bloquea puertos `4001`/`7496`; `run_paper` exige `--execute --confirm-hash` y `decision_gate.can_execute()`. |
+| Fuga de datos sensibles a LLM / Timescale | `orchestrator` redacta montos personales para proveedores externos; `.env.llm` aislado en `agent`; `personal.db` nunca se replica a TimescaleDB. |
+| Inferencia CPU de `qwen2.5:7b` supera 120s/300s en prompts largos con RAG | En máquina sin GPU, fijar `OLLAMA_MODEL=qwen2.5:3b` (`~1m35s` verificado en vivo) para uso local fluido o usar `gemini` (con estado redactado) para síntesis largas. |
+| Cobertura parcial en proveedor gratuito secundario (`stooq`) | Validado `yfinance` + BCRP Venta `PD04638PD` con `data_health` al 100% en 34 ETFs + `PEN/USD`. |
+| Edición de código sin reconstruir imagen `test` | `Dockerfile` copia `config/`, `sql/`, `src/` y `tests/` dentro de `fin-agent:local`: ejecutar siempre `docker compose build test && docker compose run --rm test`. |
+| Pasar `AGE_SECRET_KEY` en `backup --verify-restore` | Usar `docker compose --profile backup run --rm -e AGE_SECRET_KEY backup ...` para inyectar la variable en el contenedor sin guardarla en `.env`. |
+
+### Criterios de aceptación globales
+- [x] Conversión, valoración *mark-to-market*, gate FX por par y simuladores operando nativamente en `PEN` (*fail-closed*).
+- [x] Políticas y skills (`politica.yaml`, `politica_inversion.md`, `objetivo.yaml`, `contratos.yaml`, `decision.yaml`) alineadas tras aprobar **D1–D9**.
+- [x] Aislamiento de credenciales (`.env`, `.env.llm`, `.env.broker`), respaldo cifrado con `--verify-restore` verificado en vivo y TimescaleDB (`cagg_sector_daily`) operativo en vivo.
+- [x] Suite automatizada al 100% en verde (`docker compose build test && docker compose run --rm test`).
+- [ ] `src/jobs/watcher.py` y `src/agent/main.py` implementados y probados en Docker.
+- [ ] 3 meses validados en IBKR *Paper Trading* (`--execute --confirm-hash`) con costos y spreads auditados.
+- [ ] Operación continua 24/7 en VPS tras restauración verificada y acceso exclusivo vía Tailscale.
+
+---
+
+## 7. Comandos operativos de referencia (Docker)
 
 ```bash
-# Levantar capa analítica TimescaleDB y sincronizar desde market.db (:ro)
-docker compose --profile analytics up -d timescaledb
-docker compose --profile analytics run --rm analytics-sync
+# Pruebas obligatorias tras cada cambio de código
+docker compose build test
+docker compose run --rm test
+docker compose run --rm -v "$(pwd)/compose.yaml:/app/compose.yaml:ro" -v "$(pwd)/.agents:/app/.agents:ro" test pytest -q
+
+# Datos de mercado, salud y capa analítica
+docker compose --profile sync run --rm sync python -m src.jobs.sync_market_multi --period 5d
+docker compose --profile agent run --rm --no-deps agent python -m src.jobs.data_health --include-research --journal-db /data/state/journal.db
+docker compose --profile analytics up -d --wait timescaledb
+docker compose --profile analytics run --rm analytics-sync python -m src.jobs.sync_timescale --compute-crowd
+docker compose --profile analytics run --rm analytics-sync python -m src.jobs.sector_heatmap --source timescaledb
+
+# Extractos, RAG, consulta, simulación y Paper Trading (--dry-run por defecto)
+docker compose --profile ingest run --rm ingest python -m src.jobs.ingest_personal --dry-run
+docker compose --profile ingest run --rm ingest python -m src.jobs.ingest_docs
+docker compose --profile agent run --rm agent python -m src.jobs.ask_agent "¿Cómo está mi liquidez y qué debo hacer?"
+docker compose --profile sim run --rm simulator
+docker compose --profile broker run --rm executor python -m src.jobs.run_paper --contribution 2500
+
+# Respaldo cifrado y verificación de restauración (sin guardar AGE_SECRET_KEY en .env)
+docker compose --profile backup run --rm backup python -m src.jobs.backup --keep 14
+docker compose --profile backup run --rm -e AGE_SECRET_KEY backup python -m src.jobs.backup --verify-restore /backups/<ARCHIVO>.tar.gz.age
 ```

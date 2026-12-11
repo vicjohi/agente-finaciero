@@ -4,7 +4,7 @@ Sistema personal de análisis financiero, simulación determinista, RAG local y 
 
 > **Lectura obligatoria antes de tocar código:**
 > 1. `AGENTS.md` (reglas duras del proyecto)
-> 2. `docs/PLAN.md` y [`docs/PLAN_PEN_V2.md`](docs/PLAN_PEN_V2.md) (arquitectura, fases y migración completa a `PEN`)
+> 2. [`docs/PLAN.md`](docs/PLAN.md) (plan maestro unificado: arquitectura, migración a `PEN`, gobernanza D1–D9 y hoja de ruta Fases 5–7)
 > 3. `.agents/skills/*/SKILL.md` (guardrails por dominio; para recomendar u operar, empieza por `decision-protocol`)
 > 4. `config/politica.yaml`, `config/politica_inversion.md`, `config/objetivo.yaml` y `config/contratos.yaml` (política financiera vigente)
 
