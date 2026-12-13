@@ -3,10 +3,25 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-KEEP_TIMESCALE="${1:-}"
+KEEP_TIMESCALE=0
+SKIP_SYNC=0
+for arg in "$@"; do
+  case "$arg" in
+    --keep-timescale) KEEP_TIMESCALE=1 ;;
+    --skip-sync) SKIP_SYNC=1 ;;
+    *)
+      echo "Uso: $0 [--skip-sync] [--keep-timescale]" >&2
+      exit 2
+      ;;
+  esac
+done
 
-echo "[weekly_ops] 1/5 sync_market_multi (--period 1mo)"
-docker compose --profile sync run --rm sync python -m src.jobs.sync_market_multi --period 1mo
+if [ "$SKIP_SYNC" -eq 0 ]; then
+  echo "[weekly_ops] 1/5 sync_market_multi (--period 1mo)"
+  docker compose --profile sync run --rm sync python -m src.jobs.sync_market_multi --period 1mo
+else
+  echo "[weekly_ops] 1/5 sync_market_multi omitido (--skip-sync)"
+fi
 
 echo "[weekly_ops] 2/5 data_health (--include-research)"
 docker compose --profile agent run --rm --no-deps agent python -m src.jobs.data_health --include-research --journal-db /data/state/journal.db
@@ -18,7 +33,7 @@ echo "[weekly_ops] 4/5 timescaledb + sync_timescale (--compute-crowd)"
 docker compose --profile analytics up -d --wait timescaledb
 docker compose --profile analytics run --rm analytics-sync python -m src.jobs.sync_timescale --compute-crowd
 
-if [ "$KEEP_TIMESCALE" != "--keep-timescale" ]; then
+if [ "$KEEP_TIMESCALE" -eq 0 ]; then
   echo "[weekly_ops] 5/5 stop timescaledb (usa --keep-timescale para dejarlo activo)"
   docker compose --profile analytics stop timescaledb
 else

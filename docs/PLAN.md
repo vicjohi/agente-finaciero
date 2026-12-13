@@ -130,7 +130,7 @@ fin-agent/
 #### A. Operación continua local (Fase 5 operativa)
 1. **Rutina operativa local y metas activas:**
    - Activar `docker compose --profile always-on up -d watcher` (o usar `./scripts/daily_ops.sh`, que ejecuta `sync_market_multi --period 5d` → `data_health --include-research` → `watcher --once --include-research --notify-telegram`) tras el cierre de bolsas (`18:30 America/Lima`).
-   - Programar en el host la rutina diaria (`./scripts/daily_ops.sh`, más `ingest_personal` cuando haya nuevos CSV en `inbox/`) y semanal (`./scripts/weekly_ops.sh`, que corre `--period 1mo` + `data_health` + `backup --keep 14` + `sync_timescale --compute-crowd`), más `--verify-restore` mensual. En este host WSL2 (sin daemon `cron` activo), programar vía Programador de Tareas de Windows (`wsl.exe -- bash -lc "/home/jose/proyectos/fin-agent/scripts/daily_ops.sh"`); en el VPS de Fase 7, vía `cron` o `systemd timers`.
+   - En este host WSL2 (sin daemon `cron` activo), programar vía `./scripts/install_windows_tasks.ps1` (crea `FinAgent-DailyOps` L–V `18:30` y `FinAgent-WeeklyOps` sábados `10:00` llamando a `./scripts/run_scheduled_ops.sh`), con `StartWhenAvailable` para recuperar corridas perdidas tras apagar la PC, `flock`, espera a Docker Desktop y control diario de cuota EODHD (`--skip-sync` si ya sincronizó hoy). Logs y marcas en `~/.local/state/fin-agent/logs/`. Más `ingest_personal` cuando haya nuevos CSV en `inbox/` y `--verify-restore` mensual. En el VPS de Fase 7, migrar el disparo a `cron` o `systemd timers`.
    - **Prioridad financiera actual del gate:** reponer el colchón de liquidez (actualmente `~2.5–2.9` meses frente a los `6` meses obligatorios que hoy activan `REPONER_LIQUIDEZ`) y monitorear la cohorte `cohorte_1500_2026_12` en sus cortes de 30, 60, 90 y 120 días.
 
 #### B. Fase 6: Validación en *Paper Trading* y *Shadow Mode* (Meses 4–7)
@@ -191,9 +191,12 @@ docker compose --profile sim run --rm simulator
 docker compose --profile broker run --rm executor python -m src.jobs.run_paper --check-contracts
 docker compose --profile broker run --rm executor python -m src.jobs.run_paper --contribution 3000
 
-# Rutinas reproducibles de Fase 5 (diaria y semanal)
+# Rutinas reproducibles de Fase 5 (diaria, semanal y wrapper resiliente / Task Scheduler)
 ./scripts/daily_ops.sh
 ./scripts/weekly_ops.sh
+./scripts/run_scheduled_ops.sh daily --dry-run
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_tasks.ps1          # instalar/actualizar tareas Windows
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install_windows_tasks.ps1 -Uninstall # desinstalar tareas Windows
 
 # Respaldo cifrado y verificación de restauración (sin guardar AGE_SECRET_KEY en .env)
 docker compose --profile backup run --rm backup python -m src.jobs.backup --keep 14
