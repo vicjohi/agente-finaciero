@@ -129,8 +129,8 @@ fin-agent/
 
 #### A. Operación continua local (Fase 5 operativa)
 1. **Rutina operativa local y metas activas:**
-   - Activar `docker compose --profile always-on up -d watcher` (o `--once` programado) tras el cierre de bolsas (`18:30 America/Lima`).
-   - Programar en el host (cron / Task Scheduler / systemd timers): `sync_market_multi --period 5d` → `ingest_personal` (cuando haya nuevos CSV en `inbox/`) → `data_health --include-research --journal-db /data/state/journal.db`; semanal `--period 1mo` + `backup --keep 14` + `sync_timescale`; mensual `--verify-restore`.
+   - Activar `docker compose --profile always-on up -d watcher` (o usar `./scripts/daily_ops.sh`, que ejecuta `sync_market_multi --period 5d` → `data_health --include-research` → `watcher --once --include-research --notify-telegram`) tras el cierre de bolsas (`18:30 America/Lima`).
+   - Programar en el host la rutina diaria (`./scripts/daily_ops.sh`, más `ingest_personal` cuando haya nuevos CSV en `inbox/`) y semanal (`./scripts/weekly_ops.sh`, que corre `--period 1mo` + `data_health` + `backup --keep 14` + `sync_timescale --compute-crowd`), más `--verify-restore` mensual. En este host WSL2 (sin daemon `cron` activo), programar vía Programador de Tareas de Windows (`wsl.exe -- bash -lc "/home/jose/proyectos/fin-agent/scripts/daily_ops.sh"`); en el VPS de Fase 7, vía `cron` o `systemd timers`.
    - **Prioridad financiera actual del gate:** reponer el colchón de liquidez (actualmente `~2.5–2.9` meses frente a los `6` meses obligatorios que hoy activan `REPONER_LIQUIDEZ`) y monitorear la cohorte `cohorte_1500_2026_12` en sus cortes de 30, 60, 90 y 120 días.
 
 #### B. Fase 6: Validación en *Paper Trading* y *Shadow Mode* (Meses 4–7)
@@ -190,6 +190,10 @@ docker compose --profile agent run --rm agent python -m src.jobs.ask_agent "¿C�
 docker compose --profile sim run --rm simulator
 docker compose --profile broker run --rm executor python -m src.jobs.run_paper --check-contracts
 docker compose --profile broker run --rm executor python -m src.jobs.run_paper --contribution 3000
+
+# Rutinas reproducibles de Fase 5 (diaria y semanal)
+./scripts/daily_ops.sh
+./scripts/weekly_ops.sh
 
 # Respaldo cifrado y verificación de restauración (sin guardar AGE_SECRET_KEY en .env)
 docker compose --profile backup run --rm backup python -m src.jobs.backup --keep 14
