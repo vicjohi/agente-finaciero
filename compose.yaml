@@ -99,7 +99,7 @@ services:
       - ./config:/app/config:ro
 
   ib-gateway:
-    image: ghcr.io/gnzsnz/ib-gateway:10.30.1s
+    image: ghcr.io/gnzsnz/ib-gateway:10.50.1k
     env_file:
       - path: .env.broker
         required: false
@@ -107,6 +107,7 @@ services:
     restart: unless-stopped
     environment:
       TRADING_MODE: paper
+      READ_ONLY_API: "no"
     expose:
       - "4004"
     networks:

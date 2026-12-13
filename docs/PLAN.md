@@ -68,7 +68,7 @@ Todos los servicios operativos heredan `&base` (`read_only: true`, `tmpfs: [/tmp
 | `simulator` | `sim` | `python -m src.engine.simulator` | `market_data:ro`, `personal_data:ro`, `agent_state:ro`, `./config:ro` |
 | `backup` | `backup` | `python -m src.jobs.backup` | `market_data:ro`, `personal_data:ro`, `agent_state:ro`, `./backups:/backups` |
 | `executor` | `broker` | `python -m src.jobs.run_paper` | `.env` + `.env.broker`; `market_data:ro`, `personal_data:ro`, `agent_state`, red interna `broker_net` |
-| `ib-gateway` | `broker` | `ghcr.io/gnzsnz/ib-gateway:10.30.1s` (`TRADING_MODE: paper`) | `.env.broker` (`TWS_USERID`, `TWS_PASSWORD`); redes `broker_net` + `egress` (`expose: 4004`), sin SQLite |
+| `ib-gateway` | `broker` | `ghcr.io/gnzsnz/ib-gateway:10.50.1k` (`TRADING_MODE: paper`, `READ_ONLY_API: "no"`) | `.env.broker` (`TWS_USERID`, `TWS_PASSWORD`); redes `broker_net` + `egress` (`expose: 4004`), sin SQLite |
 | `timescaledb` | `analytics` | `timescale/timescaledb:2.17.2-pg16` (`127.0.0.1:5432`) | Exige `TIMESCALE_PASSWORD`; `timescale_data` + `./sql/timescaledb/init.sql:ro` |
 | `analytics-sync` | `analytics` | `python -m src.jobs.sync_timescale` | `market_data:ro`, `./config:ro`, depende de `timescaledb` healthy (`personal.db` nunca replicada) |
 | `ollama` | `local-llm` | `ollama/ollama:0.5.4` (`127.0.0.1:11434`) | Volumen `ollama:/root/.ollama` |
@@ -134,8 +134,8 @@ fin-agent/
    - **Prioridad financiera actual del gate:** reponer el colchón de liquidez (actualmente `~2.5–2.9` meses frente a los `6` meses obligatorios que hoy activan `REPONER_LIQUIDEZ`) y monitorear la cohorte `cohorte_1500_2026_12` en sus cortes de 30, 60, 90 y 120 días.
 
 #### B. Fase 6: Validación en *Paper Trading* y *Shadow Mode* (Meses 4–7)
-1. Completar `.env.broker` con tus credenciales paper reales (`TWS_USERID`, `TWS_PASSWORD`, `TRADING_MODE=paper`, `IBKR_MODE=paper`) y verificar login en `ib-gateway` (`docker compose --profile broker up -d ib-gateway`).
-2. Validar en cuenta **paper** la resolución de los 12 contratos UCITS de `config/contratos.yaml` (`SMART` + `primaryExchange: LSEETF`, acciones enteras, órdenes `LMT`).
+1. **[Verificado]** `.env.broker` configurado con credenciales paper (`TWS_USERID`, `TWS_PASSWORD`, `TRADING_MODE=paper`, `IBKR_MODE=paper`) y login validado en `ib-gateway:10.50.1k` (`docker compose --profile broker up -d ib-gateway`).
+2. **[Verificado]** Validada en cuenta **paper** la resolución de los 12 contratos UCITS de `config/contratos.yaml` (`SMART` + `primaryExchange: LSEETF`, con `conId` verificados mediante `--check-contracts`). Pendiente validar órdenes `LMT` enteras al ejecutar `--execute --confirm-hash`.
 3. Ejecutar el flujo completo durante 3 meses en *Shadow Mode*: **`watcher` → `agent` → `simulator.py` → confirmación humana (`--execute --confirm-hash <HASH>`) → orden paper en IBKR**.
 4. Auditar al cierre del trimestre tarifas reales del bróker, spread FX real, desviación de pesos y consumo mensual de tokens.
 
@@ -188,7 +188,8 @@ docker compose --profile ingest run --rm ingest python -m src.jobs.ingest_person
 docker compose --profile ingest run --rm ingest python -m src.jobs.ingest_docs
 docker compose --profile agent run --rm agent python -m src.jobs.ask_agent "¿Cómo está mi liquidez y qué debo hacer?"
 docker compose --profile sim run --rm simulator
-docker compose --profile broker run --rm executor python -m src.jobs.run_paper --contribution 2500
+docker compose --profile broker run --rm executor python -m src.jobs.run_paper --check-contracts
+docker compose --profile broker run --rm executor python -m src.jobs.run_paper --contribution 3000
 
 # Respaldo cifrado y verificación de restauración (sin guardar AGE_SECRET_KEY en .env)
 docker compose --profile backup run --rm backup python -m src.jobs.backup --keep 14
