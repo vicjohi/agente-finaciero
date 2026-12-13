@@ -405,6 +405,39 @@ def parse_twelvedata_json(
     )
 
 
+DEFAULT_TWELVEDATA_MIN_INTERVAL = 8.0
+_LAST_TWELVEDATA_CALL_TS: float | None = None
+
+
+def throttle_twelvedata(
+    min_interval: float | None = None,
+    *,
+    now_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> float:
+    """Espacia llamadas reales a Twelve Data para respetar el límite gratuito (8 req/min)."""
+    global _LAST_TWELVEDATA_CALL_TS
+    if min_interval is None:
+        raw_env = os.getenv("TWELVEDATA_MIN_INTERVAL_SECONDS", "").strip()
+        try:
+            interval = float(raw_env) if raw_env else DEFAULT_TWELVEDATA_MIN_INTERVAL
+        except ValueError:
+            interval = DEFAULT_TWELVEDATA_MIN_INTERVAL
+    else:
+        interval = float(min_interval)
+
+    slept = 0.0
+    now = float(now_fn())
+    if interval > 0 and _LAST_TWELVEDATA_CALL_TS is not None:
+        elapsed = now - _LAST_TWELVEDATA_CALL_TS
+        if elapsed < interval:
+            slept = interval - elapsed
+            sleep_fn(slept)
+            now = float(now_fn())
+    _LAST_TWELVEDATA_CALL_TS = now
+    return slept
+
+
 def fetch_twelvedata_prices(
     symbol: str,
     *,
@@ -422,6 +455,8 @@ def fetch_twelvedata_prices(
         return []
     if request_delay > 0:
         time.sleep(request_delay)
+    if http_get is None:
+        throttle_twelvedata()
     getter = http_get or _default_http_get
     q_sym = urllib.parse.quote(symbol.strip())
     q_key = urllib.parse.quote(key)
@@ -453,6 +488,8 @@ def fetch_twelvedata_fx(
     key = (api_key if api_key is not None else os.getenv("TWELVEDATA_API_KEY", "")).strip()
     if not key:
         return []
+    if http_get is None:
+        throttle_twelvedata()
     getter = http_get or _default_http_get
     q_sym = urllib.parse.quote(symbol.strip())
     q_key = urllib.parse.quote(key)

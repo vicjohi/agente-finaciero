@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import yaml
 
+import src.data.providers as providers_mod
 from src.agent import main as agent_main
 from src.agent.orchestrator import answer_question
 from src.broker.ibkr_client import BrokerOrderAck, BrokerOrderRequest, IBKRGatewayClient
@@ -22,6 +23,7 @@ from src.data.providers import (
     fetch_twelvedata_prices,
     fetch_with_fallback_and_validate,
     filter_open_market_intraday_rows,
+    throttle_twelvedata,
 )
 from src.db.journal import (
     get_recent_decisions,
@@ -559,3 +561,34 @@ def test_wave4_watcher_and_agent_repl(tmp_path: Path, capsys: pytest.CaptureFixt
         ask_agent.answer_question = orig_answer  # type: ignore[assignment]
     out_cli = capsys.readouterr().out
     assert "[decision-gate] status=PROPONER proposal_hash=abc123" in out_cli
+
+
+def test_twelvedata_throttle_respects_min_interval() -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+
+    def _now() -> float:
+        return clock[0]
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock[0] += sec
+
+    prev_ts = providers_mod._LAST_TWELVEDATA_CALL_TS
+    providers_mod._LAST_TWELVEDATA_CALL_TS = None
+    try:
+        s1 = throttle_twelvedata(8.0, now_fn=_now, sleep_fn=_sleep)
+        assert s1 == pytest.approx(0.0)
+        assert sleeps == []
+
+        clock[0] += 2.5
+        s2 = throttle_twelvedata(8.0, now_fn=_now, sleep_fn=_sleep)
+        assert s2 == pytest.approx(5.5)
+        assert sleeps == [pytest.approx(5.5)]
+
+        clock[0] += 9.0
+        s3 = throttle_twelvedata(8.0, now_fn=_now, sleep_fn=_sleep)
+        assert s3 == pytest.approx(0.0)
+        assert len(sleeps) == 1
+    finally:
+        providers_mod._LAST_TWELVEDATA_CALL_TS = prev_ts
