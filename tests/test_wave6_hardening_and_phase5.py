@@ -16,7 +16,13 @@ import yaml
 import src.data.providers as providers_mod
 from src.agent import main as agent_main
 from src.agent.orchestrator import answer_question
-from src.broker.ibkr_client import BrokerOrderAck, BrokerOrderRequest, IBKRGatewayClient
+from src.broker.ibkr_client import (
+    BrokerOrderAck,
+    BrokerOrderRequest,
+    IBKRGatewayClient,
+    resolve_increment_from_rules,
+    snap_price_to_tick,
+)
 from src.broker.paper_executor import execute_rebalance_plan
 from src.data.providers import (
     fetch_eodhd_prices,
@@ -592,3 +598,84 @@ def test_twelvedata_throttle_respects_min_interval() -> None:
         assert len(sleeps) == 1
     finally:
         providers_mod._LAST_TWELVEDATA_CALL_TS = prev_ts
+
+
+def test_ibkr_price_tick_snapping_and_market_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = [
+        SimpleNamespace(lowEdge=0.0, increment=0.005),
+        SimpleNamespace(lowEdge=100.0, increment=0.02),
+        SimpleNamespace(lowEdge=200.0, increment=0.05),
+    ]
+    assert resolve_increment_from_rules(181.7643, rules, fallback_min_tick=0.0001) == pytest.approx(0.02)
+    assert resolve_increment_from_rules(50.0, rules, fallback_min_tick=0.01) == pytest.approx(0.005)
+    assert resolve_increment_from_rules(181.7643, [], fallback_min_tick=0.01) == pytest.approx(0.01)
+
+    assert snap_price_to_tick(181.7643, 0.02, action="BUY") == pytest.approx(181.76)
+    assert snap_price_to_tick(181.7643, 0.02, action="SELL") == pytest.approx(181.78)
+
+    captured_orders: list[Any] = []
+
+    class _FakeStock:
+        def __init__(self, symbol: str, exchange: str, currency: str, **kwargs: Any) -> None:
+            self.symbol = symbol
+            self.exchange = exchange
+            self.currency = currency
+            self.conId = 375855577
+            self.primaryExchange = kwargs.get("primaryExchange", "")
+
+    class _FakeLimitOrder:
+        def __init__(self, action: str, quantity: float, lmt_price: float) -> None:
+            self.action = action
+            self.totalQuantity = quantity
+            self.lmtPrice = lmt_price
+
+    class _FakeMarketOrder:
+        def __init__(self, action: str, quantity: float) -> None:
+            self.action = action
+            self.totalQuantity = quantity
+
+    class _FakeIB:
+        def isConnected(self) -> bool:
+            return True
+
+        def qualifyContracts(self, contract: Any) -> list[Any]:
+            return [contract]
+
+        def reqContractDetails(self, _contract: Any) -> list[Any]:
+            return [SimpleNamespace(minTick=0.0001, marketRuleIds="1909,1909")]
+
+        def reqMarketRule(self, rule_id: int) -> list[Any]:
+            assert rule_id == 1909
+            return rules
+
+        def placeOrder(self, _contract: Any, order: Any) -> Any:
+            captured_orders.append(order)
+            return SimpleNamespace(
+                order=SimpleNamespace(orderId=42),
+                orderStatus=SimpleNamespace(status="PreSubmitted"),
+                log=[],
+            )
+
+    fake_mod = SimpleNamespace(Stock=_FakeStock, LimitOrder=_FakeLimitOrder, MarketOrder=_FakeMarketOrder)
+    monkeypatch.setitem(sys.modules, "ib_async", fake_mod)
+
+    client = IBKRGatewayClient(trading_mode="paper", port=4004)
+    client._ib = _FakeIB()
+    ack = client.place_order(
+        BrokerOrderRequest(
+            ticker="VWRA",
+            action="BUY",
+            quantity=5.0,
+            amount_base=3500.0,
+            currency="USD",
+            order_type="LMT",
+            limit_price=181.7643,
+            exchange="SMART",
+            primary_exchange="LSEETF",
+        )
+    )
+    assert len(captured_orders) == 1
+    assert captured_orders[0].lmtPrice == pytest.approx(181.76)
+    assert captured_orders[0].tif == "DAY"
+    assert ack.broker_order_id == "42"
+    assert ack.status == "PreSubmitted"

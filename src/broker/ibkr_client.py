@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, Sequence
 
 import yaml
 from dotenv import load_dotenv
@@ -15,6 +17,72 @@ DEFAULT_IBKR_PAPER_PORT = 4004
 DEFAULT_CONTRACTS_PATH = Path("config/contratos.yaml")
 ALLOWED_PAPER_PORTS = {4002, 4004, 7497}
 BLOCKED_LIVE_PORTS = {4001, 7496}
+_REJECTED_ACK_STATUSES = frozenset({"Cancelled", "ApiCancelled", "Inactive", "Rejected"})
+
+
+def resolve_increment_from_rules(
+    price: float,
+    increments: Sequence[Any],
+    fallback_min_tick: float = 0.01,
+) -> float:
+    """Resuelve el incremento mínimo de precio (MiFID II / IBKR MarketRule) para un precio dado."""
+    base_fallback = (
+        float(fallback_min_tick)
+        if fallback_min_tick is not None and math.isfinite(float(fallback_min_tick)) and float(fallback_min_tick) > 0
+        else 0.01
+    )
+    if not math.isfinite(float(price)) or float(price) <= 0:
+        return base_fallback
+
+    parsed: list[tuple[float, float]] = []
+    for item in increments or ():
+        if isinstance(item, dict):
+            raw_edge = item.get("lowEdge")
+            raw_inc = item.get("increment")
+        else:
+            raw_edge = getattr(item, "lowEdge", None)
+            raw_inc = getattr(item, "increment", None)
+        try:
+            edge = float(raw_edge)
+            inc = float(raw_inc)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(edge) and math.isfinite(inc) and inc > 0:
+            parsed.append((edge, inc))
+
+    if not parsed:
+        return base_fallback
+
+    parsed.sort(key=lambda pair: pair[0])
+    chosen = base_fallback
+    matched = False
+    target = float(price)
+    for edge, inc in parsed:
+        if edge <= target:
+            chosen = inc
+            matched = True
+        else:
+            break
+    return chosen if matched else base_fallback
+
+
+def snap_price_to_tick(
+    price: float,
+    tick: float,
+    *,
+    action: str = "BUY",
+) -> float:
+    """Ajusta un precio límite al múltiplo exacto de `tick` usando redondeo Decimal conservador."""
+    p_dec = Decimal(str(float(price)))
+    t_dec = Decimal(str(float(tick)))
+    if p_dec <= 0 or t_dec <= 0:
+        raise ValueError(f"Precio ({price}) y tick ({tick}) deben ser positivos.")
+    rounding = ROUND_DOWN if str(action).strip().upper() == "BUY" else ROUND_UP
+    units = (p_dec / t_dec).to_integral_value(rounding=rounding)
+    snapped = units * t_dec
+    if snapped < t_dec:
+        snapped = t_dec
+    return float(snapped)
 
 
 def load_contracts_config(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
@@ -54,6 +122,7 @@ class BrokerOrderRequest:
     limit_price: float | None = None
     exchange: str = "SMART"
     primary_exchange: str = ""
+    tif: str = "DAY"
 
 
 @dataclass(frozen=True)
@@ -162,6 +231,50 @@ class IBKRGatewayClient:
             finally:
                 self._ib = None
 
+    def _resolve_contract_tick(self, contract: Any, price: float) -> float:
+        """Consulta minTick y marketRuleIds de IBKR para determinar el incremento válido."""
+        fallback_tick = 0.01
+        if self._ib is None or not hasattr(self._ib, "reqContractDetails"):
+            return fallback_tick
+        try:
+            details_list = self._ib.reqContractDetails(contract)
+        except Exception:
+            return fallback_tick
+        if not details_list:
+            return fallback_tick
+        details = details_list[0]
+        raw_min_tick = getattr(details, "minTick", 0.0) or 0.0
+        try:
+            parsed_min_tick = float(raw_min_tick)
+            if math.isfinite(parsed_min_tick) and parsed_min_tick > 0:
+                fallback_tick = parsed_min_tick
+        except (TypeError, ValueError):
+            pass
+
+        market_rule_ids = str(getattr(details, "marketRuleIds", "") or "")
+        if hasattr(self._ib, "reqMarketRule") and market_rule_ids:
+            for part in market_rule_ids.split(","):
+                token = part.strip()
+                if not token:
+                    continue
+                try:
+                    rule_id = int(token)
+                except ValueError:
+                    continue
+                if rule_id <= 0:
+                    continue
+                try:
+                    rules = self._ib.reqMarketRule(rule_id)
+                except Exception:
+                    continue
+                if rules:
+                    return resolve_increment_from_rules(
+                        price,
+                        rules,
+                        fallback_min_tick=fallback_tick,
+                    )
+        return fallback_tick
+
     def place_order(self, order: BrokerOrderRequest) -> BrokerOrderAck:
         """Envía una orden en modo paper hacia ib-gateway."""
         assert_paper_trading_mode(self.trading_mode, self.port)
@@ -200,9 +313,17 @@ class IBKRGatewayClient:
             contract = qualified[0]
 
         if order.order_type.upper() == "LMT" and order.limit_price is not None:
-            ib_order = LimitOrder(action, float(order.quantity), float(order.limit_price))
+            raw_limit = float(order.limit_price)
+            if hasattr(self._ib, "reqContractDetails"):
+                tick = self._resolve_contract_tick(contract, raw_limit)
+                lmt_price = snap_price_to_tick(raw_limit, tick, action=action)
+            else:
+                lmt_price = raw_limit
+            ib_order = LimitOrder(action, float(order.quantity), lmt_price)
         else:
             ib_order = MarketOrder(action, float(order.quantity))
+
+        ib_order.tif = (order.tif or "DAY").strip().upper()
 
         trade = self._ib.placeOrder(contract, ib_order)
         if hasattr(self._ib, "sleep"):
@@ -214,13 +335,20 @@ class IBKRGatewayClient:
                 self._ib.sleep(0.2)
         order_id = str(getattr(getattr(trade, "order", None), "orderId", ""))
         status = str(getattr(getattr(trade, "orderStatus", None), "status", "Submitted"))
+        ack_message = "Orden enviada a ib-gateway en modo paper."
+        if status in _REJECTED_ACK_STATUSES:
+            for entry in reversed(getattr(trade, "log", None) or []):
+                msg = str(getattr(entry, "message", "") or "").strip()
+                if msg:
+                    ack_message = msg
+                    break
         return BrokerOrderAck(
             broker_order_id=order_id,
             ticker=order.ticker.strip().upper(),
             action=action,
             quantity=float(order.quantity),
             status=status,
-            message="Orden enviada a ib-gateway en modo paper.",
+            message=ack_message,
         )
 
     def verify_contracts(
