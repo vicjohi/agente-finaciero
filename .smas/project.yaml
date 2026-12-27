@@ -1,0 +1,7 @@
+project_id: fin-agent
+name: fin-agent
+default_classification: confidential
+cells:
+- global
+imported_agents: []
+smas_version: '1.3'

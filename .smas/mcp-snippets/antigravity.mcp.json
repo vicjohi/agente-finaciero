@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "smas-memory": {
+      "command": "uv",
+      "args": ["run", "--project", "/home/jose/proyectos/SMAS", "smas-mcp"],
+      "env": {
+        "SMAS_HOST": "127.0.0.1",
+        "SMAS_PORT": "8765"
+      }
+    }
+  }
+}
